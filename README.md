@@ -17,7 +17,7 @@
 
 I'm not a programmer, just a regular user who wanted my own music player for YouTube. So I made one with AI ([Claude](https://claude.ai/code)). It's open source now — take it, change it, make your own.
 
-What it does on iPhone and iPad: plays music in the background, has a music mode and a video mode, a live animated background and a player customizer. English and Russian.
+What it does on iPhone and iPad: plays music and video in the background, offline playing(dowbloading), has a music mode and a video mode, a live animated background and a player customizer. English and Russian.
 
 I didn't remove YouTube ads — there are none in my country :)
 
