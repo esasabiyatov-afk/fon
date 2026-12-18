@@ -147,42 +147,24 @@ enum PlayerDiagnostics {
 
         if Task.isCancelled { return finish(all + ["(диагностику закрыли — остановлена)"], started: started) }
         await say("I. Свой SABR (звук)")
-        // Файл этого трека может сейчас играть (с 1.110 звук m.youtube — тоже файл в Caches/sabr): откладываем его
-        // на время проверок и возвращаем после (раньше проверка его удаляла — плеер терял трек).
-        let keptFile = SabrEngine.folder.appendingPathComponent(videoID + ".m4a.keep")
-        try? FileManager.default.removeItem(at: keptFile)
-        let hadFile = SabrEngine.cached(videoID).map { (try? FileManager.default.moveItem(at: $0, to: keptFile)) != nil } ?? false
-        for (label, usePo) in [("без PO-токена", false), ("с PO-токеном", true)] {
-            if let cached = SabrEngine.cached(videoID) { try? FileManager.default.removeItem(at: cached) }
-            mark = Date()
-            do {
-                let file = try await SabrEngine.shared.download(source, usePoToken: usePo, timeout: 45)
+        func probeSabr(_ source: SabrEngine.Source, label: String, usePoToken: Bool) async {
+            let started = Date()
+            let outcome = await SabrEngine.shared.probeDownload(source, usePoToken: usePoToken, timeout: 45)
+            switch outcome.result {
+            case .success(let file):
+                defer { try? FileManager.default.removeItem(at: file) }
                 let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? 0
-                await say("   \(label): скачано \(size / 1024) КБ за \(seconds(since: mark)); плеер iOS: " + (await playTest(file, headers: [:])))
-            } catch {
-                await say("   \(label): не скачалось (\(seconds(since: mark))): \(error.localizedDescription)")
+                await say("   \(label): скачано \(size / 1024) КБ за \(seconds(since: started)); плеер iOS: " + (await playTest(file, headers: [:])))
+            case .failure(let error):
+                await say("   \(label): не скачалось (\(seconds(since: started))): \(error.localizedDescription)")
             }
-            await say("     " + SabrEngine.shared.lastReport)
+            await say("     " + outcome.report)
         }
 
-        if var mobileSource = mobileTry.sabr {
-            if let cached = SabrEngine.cached(videoID) { try? FileManager.default.removeItem(at: cached) }
-            mobileSource.poToken = nil
-            mark = Date()
-            do {
-                let file = try await SabrEngine.shared.download(mobileSource, usePoToken: true, timeout: 45)
-                let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? 0
-                await say("   m.youtube (токен видео в запросе плеера): скачано \(size / 1024) КБ за \(seconds(since: mark)); плеер iOS: " + (await playTest(file, headers: [:])))
-            } catch {
-                await say("   m.youtube (токен видео в запросе плеера): не скачалось (\(seconds(since: mark))): \(error.localizedDescription)")
-            }
-            await say("     " + SabrEngine.shared.lastReport)
-        }
-
-        if hadFile {
-            let file = SabrEngine.folder.appendingPathComponent(videoID + ".m4a")
-            try? FileManager.default.removeItem(at: file)
-            try? FileManager.default.moveItem(at: keptFile, to: file)
+        await probeSabr(source, label: "без PO-токена", usePoToken: false)
+        await probeSabr(source, label: "с PO-токеном", usePoToken: true)
+        if let mobileSource = mobileTry.sabr {
+            await probeSabr(mobileSource, label: "m.youtube (токен видео в запросе плеера)", usePoToken: true)
         }
         if Task.isCancelled { return finish(all + ["(диагностику закрыли — остановлена)"], started: started) }
         await say("J. SABR с видео (360p + звук через свой поток; в музыке не используется)")

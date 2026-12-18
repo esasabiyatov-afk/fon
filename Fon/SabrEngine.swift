@@ -45,7 +45,9 @@ final class SabrEngine {
         let temp: URL
         let file: URL
         var bytes = 0
-        let finish: (Result<URL, Error>) -> Void
+        let preparation: String
+        let started: Date
+        let finish: (DownloadOutcome) -> Void
     }
 
     private let queue = DispatchQueue(label: "fon.sabr", qos: .userInitiated)
@@ -60,11 +62,7 @@ final class SabrEngine {
     private var timers: [Int: DispatchWorkItem] = [:]
     private var nextID = 1
     private var lastException: String?
-    /// Итог последней загрузки звука — для диагностики (⚙ → «Диагностика системного плеера»).
-    private var report = ""
-    /// Был ли PO-токен у последней загрузки (пишется до старта, читается в отчёте).
-    private var poNote = ""
-    var lastReport: String { queue.sync { report } }
+    typealias DownloadOutcome = (result: Result<URL, Error>, report: String)
 
     static let folder: URL = {
         let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("sabr", isDirectory: true)
@@ -84,18 +82,33 @@ final class SabrEngine {
     /// `usePoToken: false` — без PO-токена (диагностика: сравнить «с токеном» и «без»).
     func download(_ source: Source, usePoToken: Bool = true, timeout: Double = 90) async throws -> URL {
         if let file = Self.cached(source.videoID) { return file }
-        let source = await solved(source, usePoToken: usePoToken)
         Self.cleanUp()
         let file = Self.folder.appendingPathComponent(source.videoID + ".m4a")
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async { self.start(source, file: file, timeout: timeout) { continuation.resume(with: $0) } }
+        let outcome = await downloadWithReport(source, file: file, usePoToken: usePoToken, timeout: timeout)
+        return try outcome.result.get()
+    }
+
+    func probeDownload(_ source: Source, usePoToken: Bool, timeout: Double) async -> DownloadOutcome {
+        let file = Self.folder.appendingPathComponent("probe-\(UUID().uuidString).m4a")
+        return await downloadWithReport(source, file: file, usePoToken: usePoToken, timeout: timeout)
+    }
+
+    private func downloadWithReport(_ source: Source, file: URL, usePoToken: Bool, timeout: Double) async -> DownloadOutcome {
+        let started = Date()
+        let (source, preparation) = await solved(source, usePoToken: usePoToken)
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                self.start(source, file: file, timeout: timeout, preparation: preparation, started: started) {
+                    continuation.resume(returning: $0)
+                }
+            }
         }
     }
 
     /// Видео + звук двумя дорожками fMP4 (`SabrVideo`). onData(0 — видео / 1 — звук, байты), onDone(nil — всё пришло,
     /// иначе причина). Вызовы — на своей очереди. Возвращает номер для `cancel`.
     func streamVideo(_ source: Source, videoItag: Int, audioTrack: String? = nil, onData: @escaping (Int, Data) -> Void, onDone: @escaping (String?) -> Void) async -> Int {
-        let source = await solved(source)
+        let (source, _) = await solved(source)
         return await withCheckedContinuation { continuation in
             queue.async {
                 let id = self.nextID
@@ -122,32 +135,40 @@ final class SabrEngine {
     }
 
     /// n в адресе — решателем (как у обычных ссылок).
-    private func solved(_ source: Source, usePoToken: Bool = true) async -> Source {
+    private func solved(_ source: Source, usePoToken: Bool = true) async -> (Source, String) {
         var source = source
+        let tokenState: String
         if !usePoToken {
-            queue.sync { poNote = "PO-токен: не использован (проба без него)" }
-        } else if let binding = source.poBinding, !binding.isEmpty {
-            source.poToken = await Self.poToken(for: binding)
-            let detail = PoToken.cached(for: binding) != nil && source.poToken != nil ? await PoToken.shared.lastReport : "в фоне — только готовый"
-            let note = source.poToken != nil ? "PO-токен: есть (\(detail))" : "PO-токен: нет (\(await PoToken.shared.lastReport))"
-            queue.sync { poNote = note }
+            source.poToken = nil
+            tokenState = "PO-токен: отключён для пробы"
         } else {
-            queue.sync { poNote = "PO-токен: нет привязки" }
-        }
-        if var parts = URLComponents(string: source.url), let n = parts.queryItems?.first(where: { $0.name == "n" })?.value,
-           let playerURL = source.playerURL {
-            do {
-                let answer = try await ChallengeSolver.shared.solve(playerURL: playerURL, n: [n], signatures: [])
-                guard let value = answer.n[n], !value.isEmpty else { throw SolverError.message("пустой n") }
-                parts.queryItems = parts.queryItems?.map { $0.name == "n" ? URLQueryItem(name: "n", value: value) : $0 }
-                guard let url = parts.url else { throw SolverError.message("ошибка URL") }
-                source.url = url.absoluteString
-                AppJournal.add("SABR \(source.videoID): n обработан")
-            } catch {
-                AppJournal.add("SABR \(source.videoID): n не обработан, пробуем исходный адрес")
+            if let binding = source.poBinding, !binding.isEmpty {
+                source.poToken = await Self.poToken(for: binding)
             }
+            tokenState = source.poToken?.isEmpty == false ? "PO-токен: есть" : "PO-токен: нет"
         }
-        return source
+        let client = "клиент \(source.clientName) \(source.clientVersion)"
+        guard var parts = URLComponents(string: source.url),
+              let n = parts.queryItems?.first(where: { $0.name == "n" })?.value else {
+            return (source, "\(client); \(tokenState); n отсутствует")
+        }
+        guard let playerURL = source.playerURL else {
+            return (source, "\(client); \(tokenState); нет URL плеера")
+        }
+        let nState: String
+        do {
+            let answer = try await ChallengeSolver.shared.solve(playerURL: playerURL, n: [n], signatures: [])
+            guard let value = answer.n[n], !value.isEmpty else { throw SolverError.message("пустой n") }
+            parts.queryItems = parts.queryItems?.map { $0.name == "n" ? URLQueryItem(name: "n", value: value) : $0 }
+            guard let url = parts.url else { throw SolverError.message("ошибка URL") }
+            source.url = url.absoluteString
+            let state = value == n ? "n без изменений" : "n обработан"
+            nState = answer.note.isEmpty ? state : state + " (\(answer.note))"
+        } catch {
+            nState = "ошибка обработки n, использован исходный адрес"
+        }
+        AppJournal.add("SABR \(source.videoID): " + nState)
+        return (source, "\(client); \(tokenState); \(nState)")
     }
 
     /// PO-токен: в фоне — только готовый (скрытое окно там может не ответить), на экране — получить.
@@ -161,14 +182,20 @@ final class SabrEngine {
 
     // MARK: - На своей очереди
 
-    private func start(_ source: Source, file: URL, timeout: Double, finish: @escaping (Result<URL, Error>) -> Void) {
-        guard let context = prepareContext() else { return finish(.failure(Failure.message("SABR: движок не запустился (\(lastException ?? "?"))"))) }
+    private func start(_ source: Source, file: URL, timeout: Double, preparation: String, started: Date,
+                       finish: @escaping (DownloadOutcome) -> Void) {
         let id = nextID
         nextID += 1
-        let temp = file.appendingPathExtension("part")
+        let report = "задача \(id); " + preparation
+        guard let context = prepareContext() else {
+            return finish((.failure(Failure.message("SABR: движок не запустился")), report))
+        }
+        let temp = file.appendingPathExtension("\(id).part")
         FileManager.default.createFile(atPath: temp.path, contents: nil)
-        guard let handle = try? FileHandle(forWritingTo: temp) else { return finish(.failure(Failure.message("SABR: нет места для файла"))) }
-        jobs[id] = Job(handle: handle, temp: temp, file: file, finish: finish)
+        guard let handle = try? FileHandle(forWritingTo: temp) else {
+            return finish((.failure(Failure.message("SABR: нет места для файла")), report))
+        }
+        jobs[id] = Job(handle: handle, temp: temp, file: file, preparation: report, started: started, finish: finish)
         let job: [String: Any] = ["id": id, "videoId": source.videoID, "url": source.url, "config": source.config, "clientName": source.clientName,
                                   "clientVersion": source.clientVersion, "itag": 140, "formats": source.formats,
                                   "poToken": source.poToken ?? ""]
@@ -199,9 +226,10 @@ final class SabrEngine {
         var parts: [String] = ["запросов \(requests), байт \(job.bytes)"]
         if !error.isEmpty { parts.append("ошибка: \(error)") }
         if !log.isEmpty { parts.append("журнал: " + log.prefix(30).joined(separator: " | ")) }
-        if let exception = lastException { parts.append("JS: " + String(exception.prefix(120))) }
-        if !poNote.isEmpty { parts.append(poNote) }
-        report = parts.joined(separator: "; ")
+        if let status = parsed?["firstHTTPStatus"] as? Int { parts.append("первый HTTP \(status)") }
+        parts.append(String(format: "всего %.1f с", Date().timeIntervalSince(job.started)))
+        parts.append(job.preparation)
+        var report = parts.joined(separator: "; ")
         AppJournal.add("SABR звук: " + (error.isEmpty ? "готово" : error) + "; " + report)
         if error.isEmpty, job.bytes > 10_000 {
             // Длина в moov YouTube + длина фрагментов — AVPlayer показывал двойную длину (iPad, 1.104: 406 с при 203).
@@ -209,15 +237,16 @@ final class SabrEngine {
             try? FileManager.default.removeItem(at: job.file)
             do {
                 try FileManager.default.moveItem(at: job.temp, to: job.file)
-                job.finish(.success(job.file))
+                job.finish((.success(job.file), report))
             } catch {
-                job.finish(.failure(error))
+                try? FileManager.default.removeItem(at: job.temp)
+                job.finish((.failure(error), report))
             }
         } else {
             try? FileManager.default.removeItem(at: job.temp)
             let log = ((try? JSONSerialization.jsonObject(with: Data(info.utf8))) as? [String: Any])?["log"] as? [String] ?? []
             let text = error.isEmpty ? "SABR: звук не пришёл (\(job.bytes) байт)" : (error.hasPrefix("SABR") ? error : "SABR: " + error)
-            job.finish(.failure(Failure.message(([text] + log.prefix(3)).joined(separator: "; "))))
+            job.finish((.failure(Failure.message(([text] + log.prefix(3)).joined(separator: "; "))), report))
         }
     }
 
@@ -388,7 +417,7 @@ final class SabrEngine {
     static func cleanUp() {
         let keys: [URLResourceKey] = [.contentModificationDateKey]
         guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys) else { return }
-        let sorted = files.sorted {
+        let sorted = files.filter { $0.pathExtension == "m4a" && !$0.lastPathComponent.hasPrefix("probe-") }.sorted {
             let a = (try? $0.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
             let b = (try? $1.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
             return a > b

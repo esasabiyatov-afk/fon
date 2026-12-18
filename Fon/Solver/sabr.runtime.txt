@@ -134,12 +134,12 @@
   g.__fonSabrDownload = function (job) {
     const S = FonSabr; const id = job.id; const log = []; let requests = 0; let stopped = false; let finished = false;
     // Для диагностики: сколько раз пришёл каждый статус защиты потока и когда впервые; сколько байт и кусков.
-    const t0 = Date.now(); const statuses = {}; let bytes = 0; let pieces = 0; let firstByte = -1; let lastByte = -1;
+    const t0 = Date.now(); let firstHTTPStatus = null; const statuses = {}; let bytes = 0; let pieces = 0; let firstByte = -1; let lastByte = -1;
     const sec = () => ((Date.now() - t0) / 1000).toFixed(1);
     const summary = () => 'статусы: ' + (Object.keys(statuses).map((k) => k + '×' + statuses[k].n + ' с ' + statuses[k].at + ' с').join(', ') || 'нет')
       + '; кусков ' + pieces + ', ' + Math.round(bytes / 1024) + ' КБ, первый байт ' + firstByte + ' с, последний ' + lastByte + ' с, всего ' + sec() + ' с';
     const done = (error) => { if (finished) return; finished = true; stopped = true; delete g.__fonSabrJobs[id]; log.push(summary());
-      __fonNative.done(id, error || '', JSON.stringify({ log: log.slice(0, 30), requests })); };
+      __fonNative.done(id, error || '', JSON.stringify({ log: log.slice(0, 30), requests, firstHTTPStatus })); };
     try {
       const formats = job.formats.map((f) => { try { return S.buildSabrFormat(f); } catch (e) { return null; } }).filter(Boolean);
       const audio = g.__fonPickAudio(formats, job.audioTrackId);
@@ -148,7 +148,12 @@
         if (stopped) return Promise.reject(new Error('остановлено'));
         requests += 1;
         // Пустые ответы иначе крутят цикл запросов без паузы.
-        return new Promise((ok) => setTimeout(ok, requests > 1 ? 50 : 0)).then(() => g.__fonFetch(input, init));
+        return new Promise((ok) => setTimeout(ok, requests > 1 ? 50 : 0))
+          .then(() => g.__fonFetch(input, init))
+          .then((response) => {
+            if (firstHTTPStatus === null) firstHTTPStatus = response.status;
+            return response;
+          });
       };
       const stream = new S.SabrStream({ videoId: job.videoId, serverAbrStreamingUrl: job.url, videoPlaybackUstreamerConfig: job.config,
         clientInfo: { clientName: job.clientName, clientVersion: job.clientVersion }, formats, fetchFunction, poToken: job.poToken || undefined });

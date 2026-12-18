@@ -660,6 +660,7 @@ final class ChallengeSolver {
             throw SolverError.message(String((json["error"] as? String ?? "ошибка").prefix(120)))
         }
         var solved = Solved()
+        solved.note = loadedScripts ?? ""
         for (request, response) in zip(requests, responses) {
             guard response["type"] as? String == "result", let data = response["data"] as? [String: String] else {
                 throw SolverError.message(String((response["error"] as? String ?? "не решено").prefix(120)))
