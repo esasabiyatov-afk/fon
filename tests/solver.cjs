@@ -26,5 +26,18 @@ check(lib + '\nlib = {lib: lib};', `
 `);
 assert.throws(() => check(lib, 'var jsc = require("other");'), /Unknown solver module/);
 assert.throws(() => check(lib, 'var jsc = {};'), /Invalid solver export/);
+const cloneDependent = lib + `
+    const originalParse = lib.meriyah.parse;
+    lib.meriyah.parse = function(source, options) {
+        const tree = originalParse(source, options);
+        const copy = structuredClone(tree);
+        if (copy === tree || copy.body[0] === tree.body[0])
+            throw Error("Parser clone shares nodes");
+        return copy;
+    };
+`;
+const brokenParser = lib + '\nlib.meriyah.parse = () => { throw Error("Parser failure"); };';
+assert.throws(() => check(brokenParser, core), /Parser failure/);
+check(cloneDependent, core);
 if (process.argv.length === 4) check(read(process.argv[2]), read(process.argv[3]));
 console.log('OK');

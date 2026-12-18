@@ -659,13 +659,6 @@ final class ChallengeSolver {
         guard json["type"] as? String == "result", let responses = json["responses"] as? [[String: Any]] else {
             throw SolverError.message(String((json["error"] as? String ?? "ошибка").prefix(120)))
         }
-        if let code = json["preprocessed_player"] as? String {
-            lock.lock(); preprocessed = (player.key, code); lock.unlock()
-            try? code.write(to: folder.appendingPathComponent("player-\(player.key).js"), atomically: true, encoding: .utf8)
-            cleanOldPlayers(keep: player.key)
-        } else if let code = player.preprocessed {
-            lock.lock(); preprocessed = (player.key, code); lock.unlock()
-        }
         var solved = Solved()
         for (request, response) in zip(requests, responses) {
             guard response["type"] as? String == "result", let data = response["data"] as? [String: String] else {
@@ -675,6 +668,13 @@ final class ChallengeSolver {
         }
         if n.contains(where: { solved.n[$0] == nil }) { throw SolverError.message("n не решён") }
         if signatures.contains(where: { solved.signatures[$0] == nil }) { throw SolverError.message("подпись не решена") }
+        if let code = json["preprocessed_player"] as? String {
+            lock.lock(); preprocessed = (player.key, code); lock.unlock()
+            try? code.write(to: folder.appendingPathComponent("player-\(player.key).js"), atomically: true, encoding: .utf8)
+            cleanOldPlayers(keep: player.key)
+        } else if let code = player.preprocessed {
+            lock.lock(); preprocessed = (player.key, code); lock.unlock()
+        }
         return solved
     }
 
@@ -708,6 +708,12 @@ final class ChallengeSolver {
         context.exceptionHandler = { context, exception in context?.exception = exception }
         context.evaluateScript("""
         (function() {
+            // JavaScriptCore вне WebKit: Meriyah копирует простые узлы Identifier и Literal.
+            const structuredClone = globalThis.structuredClone ?? function cloneNode(value) {
+                if (Array.isArray(value)) return value.map(cloneNode);
+                if (value === null || typeof value !== "object") return value;
+                return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, cloneNode(child)]));
+            };
             \(lib)
             const modules = lib.lib ?? lib.default ?? lib;
             const {meriyah, astring} = modules;
@@ -721,6 +727,8 @@ final class ChallengeSolver {
             \(core)
             const solve = jsc.default ?? jsc;
             if (typeof solve !== "function") throw Error("Invalid solver export");
+            const ast = meriyah.parse("function f(x){return {x}}", {loc: true, ranges: true});
+            if (!astring.generate(ast)) throw Error("Invalid solver parser output");
             globalThis.jsc = solve;
         })();
         """)
