@@ -135,10 +135,17 @@ final class SabrEngine {
             queue.sync { poNote = "PO-токен: нет привязки" }
         }
         if var parts = URLComponents(string: source.url), let n = parts.queryItems?.first(where: { $0.name == "n" })?.value,
-           let playerURL = source.playerURL,
-           let answer = try? await ChallengeSolver.shared.solve(playerURL: playerURL, n: [n], signatures: []), let value = answer.n[n] {
-            parts.queryItems = parts.queryItems?.map { $0.name == "n" ? URLQueryItem(name: "n", value: value) : $0 }
-            source.url = parts.url?.absoluteString ?? source.url
+           let playerURL = source.playerURL {
+            do {
+                let answer = try await ChallengeSolver.shared.solve(playerURL: playerURL, n: [n], signatures: [])
+                guard let value = answer.n[n], !value.isEmpty else { throw SolverError.message("пустой n") }
+                parts.queryItems = parts.queryItems?.map { $0.name == "n" ? URLQueryItem(name: "n", value: value) : $0 }
+                guard let url = parts.url else { throw SolverError.message("ошибка URL") }
+                source.url = url.absoluteString
+                AppJournal.add("SABR \(source.videoID): n обработан")
+            } catch {
+                AppJournal.add("SABR \(source.videoID): n не обработан, пробуем исходный адрес")
+            }
         }
         return source
     }

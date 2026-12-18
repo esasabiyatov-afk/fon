@@ -680,19 +680,51 @@ final class ChallengeSolver {
 
     /// JSContext с решателем: скачанный свежий (если есть), иначе свой из приложения.
     private func loadContext() throws -> JSContext {
-        let scripts = try solverScripts()
+        var scripts = try solverScripts()
         lock.lock()
         let existing = loadedScripts == scripts.version ? context : nil
         lock.unlock()
         if let existing { return existing }
-        guard let context = JSContext() else { throw SolverError.message("нет JavaScriptCore") }
-        context.exceptionHandler = { context, exception in context?.exception = exception }
-        context.evaluateScript(scripts.lib + "\nObject.assign(globalThis, lib);\n" + scripts.core + "\nglobalThis.jsc = jsc;")
-        if let exception = context.exception { throw SolverError.message("решатель не загрузился: \(exception)") }
+        let context: JSContext
+        do {
+            context = try makeContext(lib: scripts.lib, core: scripts.core)
+        } catch {
+            guard scripts.version != "свой" else { throw error }
+            scripts = try bundledScripts()
+            context = try makeContext(lib: scripts.lib, core: scripts.core)
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent("yt.solver.core.min.js"))
+            AppJournal.add("Решатель из кэша несовместим, загружен встроенный")
+        }
         lock.lock()
         self.context = context
         loadedScripts = scripts.version
         lock.unlock()
+        return context
+    }
+
+    // В старом EJS экспорты прямые, в новом — default и два импорта CommonJS.
+    private func makeContext(lib: String, core: String) throws -> JSContext {
+        guard let context = JSContext() else { throw SolverError.message("нет JavaScriptCore") }
+        context.exceptionHandler = { context, exception in context?.exception = exception }
+        context.evaluateScript("""
+        (function() {
+            \(lib)
+            const modules = lib.lib ?? lib.default ?? lib;
+            const {meriyah, astring} = modules;
+            if (typeof meriyah?.parse !== "function" || typeof astring?.generate !== "function")
+                throw Error("Invalid solver modules");
+            function require(name) {
+                if (name === "meriyah") return meriyah;
+                if (name === "astring") return astring;
+                throw Error("Unknown solver module");
+            }
+            \(core)
+            const solve = jsc.default ?? jsc;
+            if (typeof solve !== "function") throw Error("Invalid solver export");
+            globalThis.jsc = solve;
+        })();
+        """)
+        if let exception = context.exception { throw SolverError.message("решатель не загрузился: \(exception)") }
         return context
     }
 
@@ -702,6 +734,10 @@ final class ChallengeSolver {
         if let l = try? String(contentsOf: lib, encoding: .utf8), let c = try? String(contentsOf: core, encoding: .utf8) {
             return (l, c, "скачанный \(c.count)")
         }
+        return try bundledScripts()
+    }
+
+    private func bundledScripts() throws -> (lib: String, core: String, version: String) {
         guard let bl = Bundle.main.url(forResource: "yt.solver.lib.min", withExtension: "txt"),
               let bc = Bundle.main.url(forResource: "yt.solver.core.min", withExtension: "txt"),
               let l = try? String(contentsOf: bl, encoding: .utf8), let c = try? String(contentsOf: bc, encoding: .utf8) else {
@@ -727,7 +763,21 @@ final class ChallengeSolver {
                   let code = String(data: data, encoding: .utf8), code.contains("yt-dlp") else { return false }
             files.append((name, code))
         }
-        for (name, code) in files { try? code.write(to: folder.appendingPathComponent(name), atomically: true, encoding: .utf8) }
+        return installScripts(files)
+    }
+
+    private func installScripts(_ files: [(String, String)]) -> Bool {
+        runLock.lock()
+        defer { runLock.unlock() }
+        guard files.count == 2, (try? makeContext(lib: files[0].1, core: files[1].1)) != nil else { return false }
+        do {
+            for (name, code) in files {
+                try code.write(to: folder.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent("yt.solver.core.min.js"))
+            return false
+        }
         // Разобранный старым решателем плеер — заново.
         lock.lock()
         context = nil
