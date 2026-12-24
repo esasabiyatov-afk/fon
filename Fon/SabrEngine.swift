@@ -60,6 +60,7 @@ final class SabrEngine {
     }
     private var videoJobs: [Int: VideoJob] = [:]
     private var timers: [Int: DispatchWorkItem] = [:]
+    private let refusalTrace = RefusalTrace(.sabr) { AppJournal.add($0) }
     // Идентификаторы запросов из __fonFetch независимы от номеров заданий и таймеров.
     private var fetchTasks: [Int: URLSessionDataTask] = [:]
     private var nextID = 1
@@ -425,6 +426,7 @@ final class SabrEngine {
                             body: data ?? Data(), error: error.map(PlaybackHTTP.describe) ?? "")
             }
         }
+        task.delegate = refusalTrace
         fetchTasks[id] = task
         task.resume()
     }

@@ -25,6 +25,23 @@ struct PlaybackHTTPTests {
         for status in [200, 206, 401, 404, 429, 500] {
             precondition(result(status, 0).mediaRefusal == nil)
         }
+        let forbidden = HTTPURLResponse(url: URL(string: "https://secret.googlevideo.com/secret?token=secret")!,
+            statusCode: 403, httpVersion: nil, headerFields: [
+                "Age": "42", "Retry-After": "secret", "WWW-Authenticate": "Bearer secret", "Set-Cookie": "secret"
+            ])!
+        let network = RefusalTrace.describe(.sabr, response: forbidden, source: .networkLoad,
+                                            proxy: false, reused: true, redirects: 1)
+        precondition(network.contains("источник: сеть") && network.contains("домен: googlevideo.com"))
+        precondition(network.contains("Age: 42 с") && network.contains("повторное"))
+        precondition(network.contains("есть Retry-After") && network.contains("есть WWW-Authenticate"))
+        precondition(!network.contains("secret"))
+        let local = RefusalTrace.describe(.direct, response: forbidden, source: .localCache,
+                                          proxy: nil, reused: nil, redirects: 0)
+        precondition(local.contains("локальный кэш") && !local.contains("прокси"))
+        let unknown = RefusalTrace.describe(.direct, response: result(403, 0).response!, source: nil,
+                                            proxy: nil, reused: nil, redirects: 0)
+        precondition(unknown.contains("источник: неизвестно") && unknown.contains("домен: другой"))
+        precondition(!unknown.contains("secret"))
         let t = Date(timeIntervalSince1970: 1_000)
         var refused = RefusedTracks()
         refused.record("a", now: t)

@@ -44,11 +44,11 @@ struct PlaybackHTTP {
         return "\(label) (\(ns.code))"
     }
 
-    static func send(_ request: URLRequest, session: URLSession = .shared) async -> PlaybackHTTP {
+    static func send(_ request: URLRequest, session: URLSession = .shared, trace: RefusalTrace? = nil) async -> PlaybackHTTP {
         let start = ProcessInfo.processInfo.systemUptime
         func elapsed() -> Int { Int((ProcessInfo.processInfo.systemUptime - start) * 1000) }
         do {
-            let (data, reply) = try await session.data(for: request)
+            let (data, reply) = try await session.data(for: request, delegate: trace)
             return PlaybackHTTP(data: data, response: reply as? HTTPURLResponse, failure: nil, milliseconds: elapsed())
         } catch {
             return PlaybackHTTP(data: Data(), response: nil, failure: describe(error), milliseconds: elapsed())
@@ -119,5 +119,53 @@ enum PlaybackRecovery: Equatable {
         if denied && !automatic { return .pause }
         if automatic && (denied || failures >= 3), let index = nextSaved() { return .saved(index) }
         return failures < 3 ? .advance : .pause
+    }
+}
+
+/// Метрики уже выполненного запроса. Ответ из URLCache отличается от ответа CDN:
+/// даже при наличии заголовка Age второй приходит по сети. Не выводим адреса,
+/// произвольные заголовки, идентификаторы сессии или содержимое ошибки.
+final class RefusalTrace: NSObject, URLSessionTaskDelegate {
+    enum Stage: String { case direct = "прямая ссылка", sabr = "SABR" }
+    private let stage: Stage
+    private let log: @Sendable (String) -> Void
+
+    init(_ stage: Stage, log: @escaping @Sendable (String) -> Void) {
+        self.stage = stage
+        self.log = log
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let last = metrics.transactionMetrics.last
+        guard let response = (last?.response ?? task.response) as? HTTPURLResponse,
+              response.statusCode == 403 else { return }
+        log(Self.describe(stage, response: response, source: last?.resourceFetchType,
+                          proxy: last?.isProxyConnection, reused: last?.isReusedConnection,
+                          redirects: metrics.redirectCount))
+    }
+
+    static func describe(_ stage: Stage, response: HTTPURLResponse,
+                         source: URLSessionTaskMetrics.ResourceFetchType?,
+                         proxy: Bool?, reused: Bool?, redirects: Int) -> String {
+        let origin: String
+        switch source {
+        case .localCache: origin = "локальный кэш"
+        case .networkLoad: origin = "сеть"
+        case .serverPush: origin = "server push"
+        default: origin = "неизвестно"
+        }
+        let host = response.url?.host?.lowercased() ?? ""
+        let domain = ["googlevideo.com", "youtube.com"].first {
+            host == $0 || host.hasSuffix("." + $0)
+        } ?? "другой"
+        var fields = ["HTTP 403 (\(stage.rawValue))", "источник: \(origin)", "домен: \(domain)", "перенаправлений: \(redirects)"]
+        if let proxy { fields.append("прокси: " + (proxy ? "да" : "нет")) }
+        if let reused { fields.append("соединение: " + (reused ? "повторное" : "новое")) }
+        if let age = response.value(forHTTPHeaderField: "Age").flatMap(UInt.init) {
+            fields.append("Age: \(age) с")
+        }
+        if response.value(forHTTPHeaderField: "Retry-After") != nil { fields.append("есть Retry-After") }
+        if response.value(forHTTPHeaderField: "WWW-Authenticate") != nil { fields.append("есть WWW-Authenticate") }
+        return fields.joined(separator: ", ")
     }
 }

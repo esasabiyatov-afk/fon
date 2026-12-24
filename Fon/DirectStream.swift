@@ -364,12 +364,14 @@ enum DirectStream {
         return file
     }
 
+    private static let refusalTrace = RefusalTrace(.direct) { AppJournal.add($0) }
+
     /// Первый 1 КБ ссылки: пускает ли googlevideo (200/206).
     static func rangeCheck(_ stream: AudioStream, timeout: TimeInterval = 10) async -> PlaybackHTTP {
         var request = URLRequest(url: stream.url, timeoutInterval: timeout)
         stream.headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
-        return await PlaybackHTTP.send(request)
+        return await PlaybackHTTP.send(request, trace: refusalTrace)
     }
 
     /// Для диагностики: звук 140 и файл 18 из готового ответа плеера (например, m.youtube — MWEB отдаёт ссылки всем
