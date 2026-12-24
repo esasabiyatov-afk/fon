@@ -34,6 +34,34 @@ struct PlaybackHTTPTests {
         precondition(!refused.contains("a", now: t.addingTimeInterval(60)))
         precondition(refused.contains("b", now: t.addingTimeInterval(60)))
         precondition(!refused.contains("b", now: t.addingTimeInterval(75)))
+        var recent = RefusedTracks()
+        precondition(!recent.preferWeb(automaticPaused: true, now: t))
+        recent.record("a", now: t)
+        recent.record("a", now: t)
+        precondition(!recent.preferWeb(automaticPaused: false, now: t))
+        precondition(recent.preferWeb(automaticPaused: true, now: t))
+        recent.record("b", now: t.addingTimeInterval(1))
+        precondition(recent.preferWeb(automaticPaused: false, now: t.addingTimeInterval(2)))
+        precondition(!recent.preferWeb(automaticPaused: false, now: t.addingTimeInterval(60)))
+        precondition(!recent.preferWeb(automaticPaused: true, now: t.addingTimeInterval(61)))
+
+        func recovery(_ foreground: Bool, _ denied: Bool, _ automatic: Bool,
+                      _ failures: Int, saved: Int? = nil) -> PlaybackRecovery {
+            PlaybackRecovery.decide(onScreen: foreground, denied: denied, playedOnce: true,
+                                    automatic: automatic, failures: failures) {
+                precondition(!foreground && automatic && (denied || failures >= 3))
+                return saved
+            }
+        }
+        precondition(recovery(true, true, false, 1) == .web)
+        precondition(recovery(true, true, true, 1) == .web)
+        precondition(recovery(true, false, true, 1) == .advance)
+        precondition(recovery(true, false, true, 2) == .web)
+        precondition(recovery(false, true, false, 1, saved: 8) == .pause)
+        precondition(recovery(false, true, true, 1, saved: 8) == .saved(8))
+        precondition(recovery(false, true, true, 1) == .advance)
+        precondition(recovery(false, true, true, 3) == .pause)
+        precondition(recovery(false, false, true, 3, saved: 8) == .saved(8))
         var automatic = AutoDownloadBackoff()
         func sample(_ seconds: Double, _ denied: Bool = true) -> Bool {
             automatic.record(denied: denied, now: t.addingTimeInterval(seconds))

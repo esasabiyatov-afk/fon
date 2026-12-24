@@ -41,7 +41,8 @@ final class OfflineStore {
     private(set) var downloading: Track?
     private var failed: [String: Date] = [:]
     private var backoff = AutoDownloadBackoff()
-    var autoDownloadsPaused: Bool { backoff.isPaused() && !pending.isEmpty }
+    var recentAutomaticRefusals: Bool { backoff.isPaused() }
+    var autoDownloadsPaused: Bool { recentAutomaticRefusals && !pending.isEmpty }
     private var lastFullPlan: Date?
     private var planTimer: Timer?
 

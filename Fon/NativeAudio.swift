@@ -450,12 +450,18 @@ final class NativeAudio: NSObject {
         return (defaults.object(forKey: "sabrOnlyUntil") as? Date ?? .distantPast) > Date()
     }
 
+    private var preferWeb: Bool {
+        refused.preferWeb(automaticPaused: OfflineStore.shared.recentAutomaticRefusals)
+    }
+
     func canStartMusic(_ id: String?) -> Bool {
-        guard let id else { return !sabrOnly }
-        if !sabrOnly && !refused.contains(id) { return true }
+        guard let id else { return !sabrOnly && !preferWeb }
+        if !sabrOnly && !preferWeb && !refused.contains(id) { return true }
         return OfflineStore.shared.file(for: id) != nil || SabrEngine.cached(id) != nil
     }
-    private var extending = false
+    private var queueRequest: UUID?
+    private var waitingForNext: (token: UUID, automatic: Bool)?
+    private var automaticAdvance = false
     private var statusObservation: NSKeyValueObservation?
     private var timeObserver: Any?
     private var controlObservation: NSKeyValueObservation?
@@ -507,6 +513,7 @@ final class NativeAudio: NSObject {
     private override init() {
         super.init()
         player.automaticallyWaitsToMinimizeStalling = true
+        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         player.volume = Float(Settings.youtubeVolume)
         NotificationCenter.default.addObserver(self, selector: #selector(itemEnded(_:)),
                                                name: .AVPlayerItemDidPlayToEndTime, object: nil)
@@ -569,6 +576,7 @@ final class NativeAudio: NSObject {
         return "активен: \(active ? "да" : "нет"), трек \(currentTrack?.id ?? "—") (\(position)), поток: \(currentClient.isEmpty ? "—" : currentClient), "
             + "\(status), \(time.isFinite ? Int(time) : 0)/\(length.isFinite ? Int(length) : 0) с, громкость \(Int(player.volume * 100))%, "
             + "неудач подряд \(failuresInRow), заранее найдено \(prefetched.count), ожидание: \(player.reasonForWaitingToPlay?.rawValue ?? "—")"
+            + (preferWeb ? ", временно выбран плеер YouTube после серии HTTP 403" : "")
             + (lastReason.map { ", последняя причина: \($0)" } ?? "")
     }
 
@@ -666,6 +674,7 @@ final class NativeAudio: NSObject {
     private func begin(url: URL, queue ids: [String]?) {
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let value = { (name: String) in items.first { $0.name == name }?.value }
+        queueRequest = nil
         playedOnce = false
         failuresInRow = 0
         loop = false
@@ -700,16 +709,18 @@ final class NativeAudio: NSObject {
 
     /// Очередь микса/плейлиста подгружается следом — текущий трек уже играет.
     private func loadQueue(seed: String, playlistID: String) {
-        guard !extending else { return }
-        extending = true
+        guard queueRequest == nil else { return }
+        let request = UUID()
+        queueRequest = request
         Task { [weak self] in
             var tracks = await YouTubeStreams.queue(videoID: seed, playlistID: playlistID)
             if tracks.isEmpty, !playlistID.hasPrefix("RD" + seed) {
                 tracks = await YouTubeStreams.queue(videoID: seed, playlistID: "RD" + seed) // «Мой микс» без входа не отдаётся
             }
-            await MainActor.run {
-                guard let self, self.active else { return }
-                self.extending = false
+            await MainActor.run { [weak self, tracks] in
+                // После перехода в YouTube предыдущий ответ может прийти уже в другой микс.
+                guard let self, self.active, self.queueRequest == request else { return }
+                self.queueRequest = nil
                 var known = Set(self.queue.map(\.id))
                 // Микс YouTube — без того, что владелец обычно пропускает (`Taste`); свой плейлист — как есть.
                 let mix = playlistID.hasPrefix("RD")
@@ -722,12 +733,22 @@ final class NativeAudio: NSObject {
                 }
                 self.queueChanged()
                 self.publish()
+                guard let waiting = self.waitingForNext, waiting.token == self.token else { return }
+                self.waitingForNext = nil
+                guard !self.interrupted, self.index + 1 < self.queue.count else {
+                    self.endBackgroundTask()
+                    return
+                }
+                self.index += 1
+                self.playCurrent(automatic: waiting.automatic)
             }
         }
     }
 
-    private func playCurrent() {
+    private func playCurrent(automatic: Bool = false, localOnly: Bool = false) {
         guard let track = currentTrack else { return }
+        waitingForNext = nil
+        automaticAdvance = automatic
         AppJournal.add("системный плеер: трек \(track.id) «\(track.title.prefix(40))» (\(index + 1) из \(queue.count))")
         let current = UUID()
         token = current
@@ -760,12 +781,17 @@ final class NativeAudio: NSObject {
         publish(loading: true)
         queueChanged()
         beginBackgroundTask()
-        // Скачан (офлайн) — с телефона, но только без сети или когда видео на обложке выключено: в скачанном
-        // файле только звук, и с 1.84 у скачанных треков пропало видео (жалоба владельца после 1.86).
-        // С сетью файл — запасной вариант, если поток не заиграет (`use`).
-        let recentlyDenied = refused.contains(track.id)
-        if let file = OfflineStore.shared.file(for: track.id), !OfflineStore.shared.online || !Settings.videoArtwork || sabrOnly || recentlyDenied {
-            if track.title.isEmpty, let saved = OfflineStore.shared.track(for: track.id), queue.indices.contains(index) {
+        // При отказе или отключённой картинке сначала используем готовый файл.
+        // Для найденного в фоне трека поиск видео на обложку не нужен.
+        let store = OfflineStore.shared
+        let denied = refused.contains(track.id)
+        let temporaryWeb = preferWeb
+        let appState = UIApplication.shared.applicationState
+        let usePage = temporaryWeb && appState == .active
+        let localFirst = localOnly || denied || !store.online || !Settings.videoArtwork
+            || appState == .background || sabrOnly || temporaryWeb
+        if localFirst, let file = store.file(for: track.id) {
+            if track.title.isEmpty, let saved = store.track(for: track.id), queue.indices.contains(index) {
                 queue[index] = saved
                 publish(loading: true)
                 queueChanged()
@@ -775,10 +801,20 @@ final class NativeAudio: NSObject {
             tryNextCandidate()
             return
         }
-        // Внутри очереди playCurrent вызывается напрямую, минуя PlayerView.load.
-        if recentlyDenied || (sabrOnly && SabrEngine.cached(track.id) != nil) {
+        if localFirst, let file = SabrEngine.cached(track.id) {
+            triedCachedAudio = true
+            triedDirect = localOnly || denied || usePage || sabrOnly || !store.online
+            candidates = [AudioStream(url: file, headers: [:], client: "Прямо звук")]
+            tryNextCandidate()
+            return
+        }
+        if denied || localOnly || usePage {
             triedDirect = true
-            tryNextCandidate() // сначала локальный кэш, затем обычный плеер
+            if usePage && !startPaused && !userPaused && !interrupted {
+                fallBackToWeb()
+            } else {
+                trackFailed()
+            }
             return
         }
         // Поток следующего трека найден заранее — сразу его; иначе прямой путь (без окна), потом окно.
@@ -875,7 +911,15 @@ final class NativeAudio: NSObject {
                     }
                 case .failed:
                     let text = item.fonFailureSummary
-                    self.lastReason = "плеер iOS: " + String(text.prefix(70))
+                    if !stream.url.isFileURL, item.errorLog()?.events.last?.errorStatusCode == 403,
+                       let id = self.currentTrack?.id {
+                        self.recordRefusal(.direct, for: id)
+                        self.triedDirect = true
+                        self.candidates.removeAll { !$0.url.isFileURL }
+                        self.lastReason = nil
+                    } else {
+                        self.lastReason = "плеер iOS: " + String(text.prefix(70))
+                    }
                     AppJournal.add("плеер iOS не смог (\(stream.client)): \(text.prefix(120))")
                     self.tryNextCandidate()
                 default:
@@ -910,7 +954,7 @@ final class NativeAudio: NSObject {
     func videoWanted() {
         // Скачанный файл или чистый звук m.youtube — в них нет картинки.
         guard active, currentClient == "Скачано" || currentClient == "Прямо звук", OfflineStore.shared.online,
-              let track = currentTrack, !refused.contains(track.id) else { return }
+              let track = currentTrack, !refused.contains(track.id), !preferWeb else { return }
         let was = currentClient
         let current = token
         Task { [weak self] in
@@ -955,15 +999,14 @@ final class NativeAudio: NSObject {
     private var playedOnceCurrent: Bool { player.currentTime().seconds > 0.5 }
 
     /// При 403, неудаче первого трека или двух подряд на экране открываем тот же трек в веб-плеере.
-    /// В фоне веб-плеер не запустится (владелец: «переходит в обычный плеер и вообще останавливается») —
-    /// там пропускаем трек, а после трёх неудач подряд (скорее всего, нет сети) встаём на паузу: ▶ попробует снова.
+    /// В фоне при автопереходе продолжаем по локальным записям очереди, если они есть.
     private func trackFailed() {
         // Запоздавший ответ поиска и таймер предыдущего кандидата уже не должны менять очередь.
         token = UUID()
         findingStream = false
         stallTimer?.invalidate()
         deadline?.invalidate()
-        if userPaused || startPaused {
+        if userPaused || startPaused || interrupted {
             userPaused = true
             player.replaceCurrentItem(with: nil)
             endBackgroundTask()
@@ -973,11 +1016,22 @@ final class NativeAudio: NSObject {
         failuresInRow += 1
         let denied = currentTrack.map { refused.contains($0.id) } ?? false
         AppJournal.add("трек не заиграл (подряд \(failuresInRow)), на экране: \(UIApplication.shared.applicationState == .active ? "да" : "нет"); \(lastReason ?? "")")
-        if UIApplication.shared.applicationState == .active {
-            if denied || !playedOnce || failuresInRow >= 2 { fallBackToWeb() } else { next() }
-        } else if failuresInRow < 3 {
-            next() // один трек недоступен (возраст, регион, медленная сеть) — пропускаем
-        } else {
+        let recovery = PlaybackRecovery.decide(onScreen: UIApplication.shared.applicationState == .active,
+                                               denied: denied, playedOnce: playedOnce, automatic: automaticAdvance,
+                                               failures: failuresInRow) {
+            nextSavedIndex
+        }
+        switch recovery {
+        case .web:
+            fallBackToWeb()
+        case .advance:
+            next(automatic: true)
+        case .saved(let at):
+            AppJournal.add("фон: следующий скачанный трек в очереди, позиция \(at + 1)")
+            index = at
+            playCurrent(automatic: true, localOnly: true)
+        case .pause:
+            if playedOnceCurrent { startAt = player.currentTime() }
             userPaused = true
             player.replaceCurrentItem(with: nil) // ▶ — заново этот трек
             publish()
@@ -1092,6 +1146,10 @@ final class NativeAudio: NSObject {
 
     func pause() {
         userPaused = true
+        if waitingForNext != nil {
+            waitingForNext = nil
+            endBackgroundTask()
+        }
         if findingStream {
             token = UUID()
             findingStream = false
@@ -1140,11 +1198,18 @@ final class NativeAudio: NSObject {
         publish()
     }
 
+    private var nextSavedIndex: Int? {
+        // Кэш проверяем только у ближайшего трека. Для остальных есть индекс медиатеки.
+        let next = index + 1
+        if queue.indices.contains(next), SabrEngine.cached(queue[next].id) != nil { return next }
+        return queue.indices.dropFirst(next).first { OfflineStore.shared.file(for: queue[$0].id) != nil }
+    }
+
     /// Без сети: следующий скачанный трек очереди, а нет такого — все скачанные вперемешку («о, это моя любимая»).
     @discardableResult
     private func playOfflineInstead() -> Bool {
         let store = OfflineStore.shared
-        if let i = queue.indices.first(where: { $0 > index && store.file(for: queue[$0].id) != nil }) {
+        if let i = nextSavedIndex {
             index = i
             playCurrent()
             return true
@@ -1156,32 +1221,36 @@ final class NativeAudio: NSObject {
         index = start
         playlistID = nil
         savedListID = nil
+        queueRequest = nil
         playCurrent()
         return true
     }
 
-    func next() {
+    func next(automatic: Bool = false) {
         guard active else { return }
         if !OfflineStore.shared.online, index + 1 >= queue.count || OfflineStore.shared.file(for: queue[index + 1].id) == nil {
             if playOfflineInstead() { return }
         }
         if index + 1 < queue.count {
-            index += 1
-            playCurrent()
+            // Во время серии 403 не проверяем по очереди все ссылки между скачанными треками.
+            if automatic, UIApplication.shared.applicationState == .background, preferWeb,
+               prefetched[queue[index + 1].id] == nil, let at = nextSavedIndex {
+                index = at
+                playCurrent(automatic: true, localOnly: true)
+            } else {
+                index += 1
+                playCurrent(automatic: automatic)
+            }
         } else if let last = currentTrack {
             // Очередь кончилась — дальше похожие (микс по последнему треку), как делает YouTube.
             playlistID = playlistID ?? "RD" + last.id
-            extending = false
-            let before = queue.count
-            let current = token
+            // Дождёмся ответа, в том числе если подгрузка уже идёт. Пауза отменяет только переход.
+            waitingForNext = (token, automatic)
+            beginBackgroundTask()
             loadQueue(seed: last.id, playlistID: playlistID!)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                guard let self, self.active, self.token == current, self.queue.count > before else { return }
-                self.index = before
-                self.playCurrent()
-            }
+            return
         }
-        if queue.count - index < 4, let seed = queue.last?.id, let list = playlistID { loadQueue(seed: seed, playlistID: list) }
+        if active, queue.count - index < 4, let seed = queue.last?.id, let list = playlistID { loadQueue(seed: seed, playlistID: list) }
     }
 
     func previous() {
@@ -1199,7 +1268,7 @@ final class NativeAudio: NSObject {
             seek(0)
             player.play()
         } else {
-            next()
+            next(automatic: true)
         }
     }
 
@@ -1296,7 +1365,9 @@ final class NativeAudio: NSObject {
         let id = queue[index + 1].id
         guard skipPrefetchID != id, prefetched[id] == nil, !prefetching.contains(id),
               OfflineStore.shared.online, !sabrOnly else { return }
-        if refused.contains(id) || (!Settings.videoArtwork && OfflineStore.shared.file(for: id) != nil) {
+        let audioOnly = !Settings.videoArtwork || UIApplication.shared.applicationState == .background
+        if preferWeb || refused.contains(id) || (audioOnly &&
+            (OfflineStore.shared.file(for: id) != nil || SabrEngine.cached(id) != nil)) {
             skipPrefetchID = id
             return
         }
@@ -1447,6 +1518,8 @@ final class NativeAudio: NSObject {
     func deactivate(keepSound: Bool = false) {
         guard active else { return }
         active = false
+        waitingForNext = nil
+        queueRequest = nil
         findingStream = false
         token = UUID()
         stallTimer?.invalidate()

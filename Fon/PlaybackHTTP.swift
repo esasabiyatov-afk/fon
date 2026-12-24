@@ -73,6 +73,12 @@ struct RefusedTracks {
         until[id] = now.addingTimeInterval(60)
     }
 
+    /// Один отказ может относиться только к треку. Для остальных ждём подтверждения
+    /// от второго трека или уже приостановленной очереди. Новых проверок не запускаем.
+    func preferWeb(automaticPaused: Bool, now: Date = Date()) -> Bool {
+        until.values.lazy.filter { $0 > now }.prefix(2).count >= (automaticPaused ? 1 : 2)
+    }
+
     func contains(_ id: String, now: Date = Date()) -> Bool {
         guard let deadline = until[id] else { return false }
         return deadline > now
@@ -99,5 +105,19 @@ struct AutoDownloadBackoff {
         refusals.removeAll()
         until = now.addingTimeInterval(300)
         return true
+    }
+}
+
+/// В фоне оставляем выбранный вручную трек на месте. При автоматическом переходе
+/// можно продолжить с ближайшей локальной записи этого же списка.
+enum PlaybackRecovery: Equatable {
+    case web, advance, pause, saved(Int)
+
+    static func decide(onScreen: Bool, denied: Bool, playedOnce: Bool, automatic: Bool,
+                       failures: Int, nextSaved: () -> Int?) -> Self {
+        if onScreen { return denied || !playedOnce || failures >= 2 ? .web : .advance }
+        if denied && !automatic { return .pause }
+        if automatic && (denied || failures >= 3), let index = nextSaved() { return .saved(index) }
+        return failures < 3 ? .advance : .pause
     }
 }
