@@ -11,6 +11,24 @@ extension Double {
     var safeInt: Int { isFinite ? Int(max(-9e15, min(9e15, self))) : 0 }
 }
 
+extension AVPlayerItem {
+    /// Не включаем errorComment и адрес запроса из AVFoundation в экспортируемый отчёт.
+    var fonFailureSummary: String {
+        var parts: [String] = []
+        if let error = error as NSError? {
+            if error.domain == NSURLErrorDomain {
+                parts.append(PlaybackHTTP.describe(error))
+            } else {
+                parts.append("код iOS \(error.code)")
+            }
+        }
+        if let event = errorLog()?.events.last {
+            parts.append("код AVPlayer \(event.errorStatusCode)")
+        }
+        return parts.isEmpty ? "нет кода ошибки" : parts.joined(separator: ", ")
+    }
+}
+
 struct AudioStream {
     let url: URL
     let headers: [String: String]
@@ -431,6 +449,7 @@ final class NativeAudio: NSObject {
     private var watchdog: Timer?
     private var waitingSince: Date?
     private var refreshingStream = false
+    private var findingStream = false
     private var triedCachedAudio = false
     /// Передача из веб-плеера (возврат в режим музыки): с какого места и на паузе ли.
     private var pendingStart: Double?
@@ -691,6 +710,10 @@ final class NativeAudio: NSObject {
         AppJournal.add("системный плеер: трек \(track.id) «\(track.title.prefix(40))» (\(index + 1) из \(queue.count))")
         let current = UUID()
         token = current
+        findingStream = false
+        refreshingStream = false
+        waitingSince = nil
+        lastReason = nil
         // Место и пауза из веб-плеера — только для первого трека после передачи.
         startAt = pendingStart.map { CMTime(seconds: $0, preferredTimescale: 600) }
         startPaused = pendingPaused
@@ -708,6 +731,7 @@ final class NativeAudio: NSObject {
         deadline?.invalidate()
         let limit = Timer(timeInterval: 30, repeats: false) { [weak self] _ in
             guard let self, self.token == current, self.active, !self.playedOnceCurrent else { return }
+            AppJournal.add("истекло время запуска трека (30 с)")
             self.trackFailed()
         }
         RunLoop.main.add(limit, forMode: .common)
@@ -807,18 +831,19 @@ final class NativeAudio: NSObject {
                     } else if let resumeAt {
                         self.player.seek(to: resumeAt)
                     }
-                    if self.startPaused {
+                    if self.startPaused || self.userPaused {
                         self.startPaused = false
                         self.deadline?.invalidate()
                         self.stallTimer?.invalidate()
                         self.pause()
+                        self.endBackgroundTask()
                     } else {
                         // Сразу, не дожидаясь «запаса» буфера (иначе ~1 с тишины в начале трека); дальше AVPlayer
                         // ведёт себя как обычно и при нехватке данных сам подождёт.
                         self.player.playImmediately(atRate: 1)
                     }
                 case .failed:
-                    let text = (item.error as NSError?)?.localizedDescription ?? "?"
+                    let text = item.fonFailureSummary
                     self.lastReason = "плеер iOS: " + String(text.prefix(70))
                     AppJournal.add("плеер iOS не смог (\(stream.client)): \(text.prefix(120))")
                     self.tryNextCandidate()
@@ -828,12 +853,12 @@ final class NativeAudio: NSObject {
             }
         }
         player.replaceCurrentItem(with: item)
-        if !startPaused { player.play() }
+        if !startPaused && !userPaused { player.play() }
         // Не заиграл за 10 с — пробуем следующий поток.
         lastProgress = Date()
         stallTimer?.invalidate()
         let timer = Timer(timeInterval: 10, repeats: false) { [weak self] _ in
-            guard let self, self.token == current, !self.playedOnceCurrent else { return }
+            guard let self, self.token == current, self.player.currentItem === item, !self.playedOnceCurrent else { return }
             self.tryNextCandidate()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -878,11 +903,14 @@ final class NativeAudio: NSObject {
         // Нет сети, а трек не скачан — играем скачанное (следующее по очереди или вперемешку).
         if !OfflineStore.shared.online, playOfflineInstead() { return }
         triedDirect = true
+        findingStream = true
+        stallTimer?.invalidate()
         let current = token
         Task { [weak self] in
             let found = await MusicSearch.shared.find(track.id)
             await MainActor.run {
                 guard let self, self.token == current, self.active else { return }
+                self.findingStream = false
                 self.use(found, for: track)
                 self.tryNextCandidate()
             }
@@ -895,6 +923,18 @@ final class NativeAudio: NSObject {
     /// В фоне веб-плеер не запустится (владелец: «переходит в обычный плеер и вообще останавливается») —
     /// там пропускаем трек, а после трёх неудач подряд (скорее всего, нет сети) встаём на паузу: ▶ попробует снова.
     private func trackFailed() {
+        // Запоздавший ответ поиска и таймер предыдущего кандидата уже не должны менять очередь.
+        token = UUID()
+        findingStream = false
+        stallTimer?.invalidate()
+        deadline?.invalidate()
+        if userPaused || startPaused {
+            userPaused = true
+            player.replaceCurrentItem(with: nil)
+            endBackgroundTask()
+            publish()
+            return
+        }
         failuresInRow += 1
         AppJournal.add("трек не заиграл (подряд \(failuresInRow)), на экране: \(UIApplication.shared.applicationState == .active ? "да" : "нет"); \(lastReason ?? "")")
         if UIApplication.shared.applicationState == .active {
@@ -902,9 +942,6 @@ final class NativeAudio: NSObject {
         } else if failuresInRow < 3 {
             next() // один трек недоступен (возраст, регион, медленная сеть) — пропускаем
         } else {
-            token = UUID()
-            stallTimer?.invalidate()
-            deadline?.invalidate()
             userPaused = true
             player.replaceCurrentItem(with: nil) // ▶ — заново этот трек
             publish()
@@ -931,10 +968,23 @@ final class NativeAudio: NSObject {
         Task { [weak self] in
             let found = await MusicSearch.shared.find(track.id)
             await MainActor.run {
-                guard let self else { return }
+                guard let self, self.token == current, self.active else { return }
                 self.refreshingStream = false
-                guard self.token == current, self.active else { return }
-                guard !found.streams.isEmpty else { return }
+                // За время поиска поток мог ожить, а пользователь — поставить трек на паузу.
+                guard !self.userPaused, !self.interrupted, self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate else {
+                    self.endBackgroundTask()
+                    return
+                }
+                guard !found.streams.isEmpty else {
+                    self.lastReason = found.reason
+                    self.endBackgroundTask()
+                    if UIApplication.shared.applicationState == .active {
+                        self.fallBackToWeb()
+                    } else {
+                        self.trackFailed()
+                    }
+                    return
+                }
                 self.candidates = Self.ordered(found.streams)
                 self.tryNextCandidate() // с того же места (`resumeAt`)
             }
@@ -946,7 +996,9 @@ final class NativeAudio: NSObject {
         guard let track = currentTrack else { return }
         AppJournal.add("переход в обычный плеер YouTube: \(track.id)")
         fellBackID = track.id
-        let url = YouTubeLinks.watch(track.id, list: playlistID) ?? YouTubeLinks.mix(track.id)
+        let url = playedOnceCurrent
+            ? handoverURL(id: track.id, time: displayTime)
+            : YouTubeLinks.watch(track.id, list: playlistID) ?? YouTubeLinks.mix(track.id)
         let reason = lastReason
         lastReason = nil
         deactivate()
@@ -970,7 +1022,11 @@ final class NativeAudio: NSObject {
     }
 
     func play() {
+        guard active else { return }
         userPaused = false
+        startPaused = false
+        // Повторное ▶ во время поиска не перезапускает трек и его 30-секундный таймер.
+        if findingStream { return }
         if player.currentItem == nil {
             failuresInRow = 0 // после «3 трека подряд не заиграли» — пробуем заново
             playCurrent()
@@ -982,6 +1038,13 @@ final class NativeAudio: NSObject {
 
     func pause() {
         userPaused = true
+        if findingStream {
+            token = UUID()
+            findingStream = false
+            deadline?.invalidate()
+            player.replaceCurrentItem(with: nil)
+            endBackgroundTask()
+        }
         player.pause()
         publish()
     }
@@ -1055,9 +1118,10 @@ final class NativeAudio: NSObject {
             playlistID = playlistID ?? "RD" + last.id
             extending = false
             let before = queue.count
+            let current = token
             loadQueue(seed: last.id, playlistID: playlistID!)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-                guard let self, self.queue.count > before else { return }
+                guard let self, self.active, self.token == current, self.queue.count > before else { return }
                 self.index = before
                 self.playCurrent()
             }
@@ -1327,6 +1391,7 @@ final class NativeAudio: NSObject {
     func deactivate(keepSound: Bool = false) {
         guard active else { return }
         active = false
+        findingStream = false
         token = UUID()
         stallTimer?.invalidate()
         deadline?.invalidate()

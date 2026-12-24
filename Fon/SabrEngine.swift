@@ -60,6 +60,8 @@ final class SabrEngine {
     }
     private var videoJobs: [Int: VideoJob] = [:]
     private var timers: [Int: DispatchWorkItem] = [:]
+    // Идентификаторы запросов из __fonFetch независимы от номеров заданий и таймеров.
+    private var fetchTasks: [Int: URLSessionDataTask] = [:]
     private var nextID = 1
     private var lastException: String?
     typealias DownloadOutcome = (result: Result<URL, Error>, report: String)
@@ -93,14 +95,34 @@ final class SabrEngine {
         return await downloadWithReport(source, file: file, usePoToken: usePoToken, timeout: timeout)
     }
 
+    /// Оба поля меняются только на queue, включая отмену до старта задания.
+    private final class DownloadState {
+        var cancelled = false
+        var id: Int?
+    }
+
     private func downloadWithReport(_ source: Source, file: URL, usePoToken: Bool, timeout: Double) async -> DownloadOutcome {
         let started = Date()
         let (source, preparation) = await solved(source, usePoToken: usePoToken)
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                self.start(source, file: file, timeout: timeout, preparation: preparation, started: started) {
-                    continuation.resume(returning: $0)
+        let state = DownloadState()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    guard !state.cancelled else {
+                        continuation.resume(returning: (.failure(CancellationError()), "отменено до запуска"))
+                        return
+                    }
+                    self.start(source, state: state, file: file, timeout: timeout, preparation: preparation, started: started) {
+                        continuation.resume(returning: $0)
+                    }
                 }
+            }
+        } onCancel: {
+            self.queue.async {
+                state.cancelled = true
+                guard let id = state.id, self.jobs[id] != nil else { return }
+                self.context?.evaluateScript("__fonSabrCancel(\(id))")
+                self.complete(id, error: "SABR: отменено", info: "")
             }
         }
     }
@@ -182,11 +204,12 @@ final class SabrEngine {
 
     // MARK: - На своей очереди
 
-    private func start(_ source: Source, file: URL, timeout: Double, preparation: String, started: Date,
+    private func start(_ source: Source, state: DownloadState, file: URL, timeout: Double, preparation: String, started: Date,
                        finish: @escaping (DownloadOutcome) -> Void) {
         let id = nextID
         nextID += 1
-        let report = "задача \(id); " + preparation
+        state.id = id
+        let report = "задача \(id), трек \(source.videoID); " + preparation
         guard let context = prepareContext() else {
             return finish((.failure(Failure.message("SABR: движок не запустился")), report))
         }
@@ -225,10 +248,14 @@ final class SabrEngine {
         let log: [String] = parsed?["log"] as? [String] ?? []
         var parts: [String] = ["запросов \(requests), байт \(job.bytes)"]
         if !error.isEmpty { parts.append("ошибка: \(error)") }
-        if !log.isEmpty { parts.append("журнал: " + log.prefix(30).joined(separator: " | ")) }
-        if let status = parsed?["firstHTTPStatus"] as? Int { parts.append("первый HTTP \(status)") }
+        if let count = parsed?["responses"] as? Int { parts.append("ответов \(count)") }
+        if let status = parsed?["firstHTTPStatus"] as? Int {
+            parts.append("первый HTTP \(status)")
+            if let last = parsed?["lastHTTPStatus"] as? Int, last != status { parts.append("последний HTTP \(last)") }
+        }
         parts.append(String(format: "всего %.1f с", Date().timeIntervalSince(job.started)))
         parts.append(job.preparation)
+        if !log.isEmpty { parts.append("журнал: " + log.prefix(30).joined(separator: " | ")) }
         var report = parts.joined(separator: "; ")
         AppJournal.add("SABR звук: " + (error.isEmpty ? "готово" : error) + "; " + report)
         if error.isEmpty, job.bytes > 10_000 {
@@ -332,6 +359,9 @@ final class SabrEngine {
         let native = JSValue(newObjectIn: context)
         let timer: @convention(block) (Int, Double) -> Void = { [weak self] id, ms in self?.schedule(id, ms: ms) }
         let cancel: @convention(block) (Int) -> Void = { [weak self] id in self?.timers.removeValue(forKey: id)?.cancel() }
+        let cancelFetch: @convention(block) (Int) -> Void = { [weak self] id in
+            self?.fetchTasks.removeValue(forKey: id)?.cancel()
+        }
         let fetch: @convention(block) (Int, String, String, String, String) -> Void = { [weak self] id, url, method, headers, body in
             self?.fetch(id, url: url, method: method, headers: headers, body: body)
         }
@@ -352,6 +382,7 @@ final class SabrEngine {
         let done: @convention(block) (Int, String, String) -> Void = { [weak self] id, error, info in self?.complete(id, error: error, info: info) }
         native?.setObject(timer, forKeyedSubscript: "timer" as NSString)
         native?.setObject(cancel, forKeyedSubscript: "cancel" as NSString)
+        native?.setObject(cancelFetch, forKeyedSubscript: "cancelFetch" as NSString)
         native?.setObject(fetch, forKeyedSubscript: "fetch" as NSString)
         native?.setObject(chunk, forKeyedSubscript: "chunk" as NSString)
         native?.setObject(done, forKeyedSubscript: "done" as NSString)
@@ -384,13 +415,16 @@ final class SabrEngine {
         request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
         request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
         if !body.isEmpty { request.httpBody = Data(base64Encoded: body) }
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             let http = response as? HTTPURLResponse
-            self?.queue.async {
-                self?.reply(id, status: http?.statusCode ?? 0, type: http?.value(forHTTPHeaderField: "Content-Type") ?? "",
-                            body: data ?? Data(), error: error?.localizedDescription ?? "")
+            self?.queue.async { [weak self] in
+                guard let self, self.fetchTasks.removeValue(forKey: id) != nil else { return }
+                self.reply(id, status: http?.statusCode ?? 0, type: http?.value(forHTTPHeaderField: "Content-Type") ?? "",
+                            body: data ?? Data(), error: error.map(PlaybackHTTP.describe) ?? "")
             }
-        }.resume()
+        }
+        fetchTasks[id] = task
+        task.resume()
     }
 
     /// Ответ — готовым Uint8Array (байты кладутся напрямую), не base64: видео — десятки МБ.

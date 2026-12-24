@@ -102,24 +102,27 @@ enum PlayerDiagnostics {
         await say("G. Обычные ссылки (как ищет системный плеер, все попытки)")
         var mark = Date()
         let plain = await DirectStream.find(videoID, sabr: false)
+        func checkStream(_ stream: AudioStream) async {
+            guard !Task.isCancelled else { return }
+            let check = stream.url.isFileURL ? "локальный файл" : (await DirectStream.rangeCheck(stream, timeout: 15)).summary
+            let player = await playTest(stream.url, headers: stream.headers)
+            await say("   \(stream.client): \(check); плеер iOS: \(player)")
+        }
         if plain.streams.isEmpty {
             await say("   нет (\(seconds(since: mark))) — \(plain.reason ?? "?")")
         } else {
             await say("   есть (\(seconds(since: mark))): \(plain.streams.map(\.client).joined(separator: ", "))" + (plain.reason.map { " (\($0))" } ?? ""))
-            for stream in plain.streams {
-                await say("   \(stream.client): HTTP " + (await rangeCheck(stream.url, headers: stream.headers)) + "; плеер iOS: " + (await playTest(stream.url, headers: stream.headers)))
-            }
+            for stream in plain.streams { await checkStream(stream) }
         }
         // Ссылки m.youtube (MWEB — как Safari на этом устройстве): там они есть у всех форматов, и у звука 140.
         // В 1.108 на iPhone 17 — 403 (запрос без токена видео и без отметки подписи STS); с 1.109 — как у страницы.
         await say("   — m.youtube (MWEB) с токеном видео и STS, как страница Safari:")
         mark = Date()
+        if Task.isCancelled { return finish(all + ["(диагностику закрыли — остановлена)"], started: started) }
         let mobileTry = await DirectStream.mobileAttempt(videoID, fallbackPlayer: nil)
-        await say("   итог (\(seconds(since: mark))): " + (mobileTry.streams.isEmpty ? "не пустили — " : "есть — ") + mobileTry.reason
+        await say("   итог (\(seconds(since: mark))): " + (mobileTry.streams.isEmpty ? "нет потока — " : "есть — ") + mobileTry.reason
                   + "; SABR из ответа: " + (mobileTry.sabr != nil ? "есть" : "нет"))
-        for stream in mobileTry.streams {
-            await say("   \(stream.client): HTTP " + (await rangeCheck(stream.url, headers: stream.headers)) + "; плеер iOS: " + (await playTest(stream.url, headers: stream.headers)))
-        }
+        for stream in mobileTry.streams { await checkStream(stream) }
 
         // H–J. SABR.
         if Task.isCancelled { return finish(all + ["(диагностику закрыли — остановлена)"], started: started) }
@@ -162,8 +165,9 @@ enum PlayerDiagnostics {
         }
 
         await probeSabr(source, label: "без PO-токена", usePoToken: false)
+        if Task.isCancelled { return finish(all + ["(диагностику закрыли — остановлена)"], started: started) }
         await probeSabr(source, label: "с PO-токеном", usePoToken: true)
-        if let mobileSource = mobileTry.sabr {
+        if !Task.isCancelled, let mobileSource = mobileTry.sabr {
             await probeSabr(mobileSource, label: "m.youtube (токен видео в запросе плеера)", usePoToken: true)
         }
         if Task.isCancelled { return finish(all + ["(диагностику закрыли — остановлена)"], started: started) }
@@ -407,7 +411,7 @@ enum PlayerDiagnostics {
                 page.serverDate = formatter.date(from: date)
             }
         } catch {
-            page.error = "нет ответа: \(error.localizedDescription)"
+            page.error = PlaybackHTTP.describe(error)
         }
         page.time = Date().timeIntervalSince(started)
         if ephemeral { session.finishTasksAndInvalidate() }
@@ -518,8 +522,10 @@ enum PlayerDiagnostics {
             request.setValue(auth, forHTTPHeaderField: "Authorization")
             YouTubeAccount.headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         }
-        guard let (data, reply) = try? await URLSession.shared.data(for: request) else { return ("нет ответа", nil) }
-        let status = (reply as? HTTPURLResponse)?.statusCode ?? 0
+        let reply = await PlaybackHTTP.send(request)
+        guard (200...299).contains(reply.status) else { return (reply.summary, nil) }
+        let data = reply.data
+        let status = reply.status
         guard let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ("HTTP \(status), не JSON", nil) }
         let playability = response["playabilityStatus"] as? [String: Any] ?? [:]
         let streaming = response["streamingData"] as? [String: Any] ?? [:]
@@ -617,19 +623,10 @@ enum PlayerDiagnostics {
 
     // MARK: - G. Ссылки
 
-    /// Первые 1 КБ ссылки: код ответа и размер (403 — ссылка есть, но не пускают).
-    private static func rangeCheck(_ url: URL, headers: [String: String]) async -> String {
-        var request = URLRequest(url: url, timeoutInterval: 15)
-        headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
-        guard let (data, reply) = try? await URLSession.shared.data(for: request) else { return "нет ответа" }
-        let http = reply as? HTTPURLResponse
-        return "\(http?.statusCode ?? 0), \(data.count) байт, всего \(http?.value(forHTTPHeaderField: "Content-Range")?.components(separatedBy: "/").last ?? "?")"
-    }
-
     /// Беззвучная проба: заиграл ли AVPlayer (до 12 с).
     @MainActor
     private static func playTest(_ url: URL, headers: [String: String]) async -> String {
+        guard !Task.isCancelled else { return "отменено" }
         let asset = AVURLAsset(url: url, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
@@ -638,9 +635,9 @@ enum PlayerDiagnostics {
         defer { player.pause(); player.replaceCurrentItem(with: nil) }
         for _ in 0..<48 {
             try? await Task.sleep(nanoseconds: 250_000_000)
+            if Task.isCancelled { return "отменено" }
             if item.status == .failed {
-                let log = item.errorLog()?.events.last.map { " [\($0.errorStatusCode) \($0.errorComment ?? "")]" } ?? ""
-                return "ошибка — " + (item.error?.localizedDescription ?? "?") + log
+                return "ошибка — " + item.fonFailureSummary
             }
             let time = CMTimeGetSeconds(player.currentTime())
             if time > 0.5 {
@@ -730,6 +727,7 @@ final class DiagnosticsViewController: UIViewController {
         work = Task { [weak self] in
             guard let self else { return }
             let result = await PlayerDiagnostics.run(videoID: self.videoID) { [weak self] line in self?.append(line) }
+            guard !Task.isCancelled else { return }
             self.text = result
             self.textView.text = result
             self.done = true
@@ -755,9 +753,20 @@ final class DiagnosticsViewController: UIViewController {
         present(sheet, animated: true)
     }
 
-    @objc private func close() {
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || navigationController?.isBeingDismissed == true || isMovingFromParent {
+            stopWork()
+        }
+    }
+
+    private func stopWork() {
         work?.cancel()
         UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    @objc private func close() {
+        stopWork()
         dismiss(animated: true)
     }
 }

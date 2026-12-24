@@ -97,18 +97,28 @@
   }
   // --- fetch для SabrStream: ответ приходит из Swift целиком
   let fetchSeq = 0; const fetches = new Map();
-  g.__fonFetch = function (input, init) {
+  g.__fonFetch = function (input, init, jobSignal) {
     init = init || {};
     return new Promise((ok, fail) => {
-      const id = ++fetchSeq; fetches.set(id, { ok, fail });
+      const signals = [init.signal, jobSignal].filter(Boolean);
+      if (signals.some(s => s.aborted)) return fail(new Error('AbortError'));
+      const id = ++fetchSeq;
       let body = '';
       if (init.body) { const b = init.body; body = g.__fonB64(b instanceof Uint8Array ? b : new Uint8Array(b.buffer || b, b.byteOffset || 0, b.byteLength)); }
-      const signal = init.signal; if (signal) signal.addEventListener('abort', () => { if (fetches.delete(id)) fail(new Error('AbortError')); });
+      const detach = () => signals.forEach(s => s.removeEventListener('abort', abort));
+      const abort = () => {
+        if (!fetches.delete(id)) return;
+        detach();
+        __fonNative.cancelFetch(id);
+        fail(new Error('AbortError'));
+      };
+      fetches.set(id, {ok, fail, detach});
+      signals.forEach(s => s.addEventListener('abort', abort));
       __fonNative.fetch(id, String(input), init.method || 'GET', JSON.stringify(init.headers || {}), body);
     });
   };
   g.__fonFetchDone = function (id, status, contentType, bodyB64, error) {
-    const f = fetches.get(id); if (!f) return; fetches.delete(id);
+    const f = fetches.get(id); if (!f) return; fetches.delete(id); f.detach();
     if (error) { f.fail(new Error(error)); return; }
     // Ответ приходит готовым Uint8Array (Swift кладёт байты сам) — в старом виде base64-строкой.
     const bytes = typeof bodyB64 === 'string' ? g.__fonUnB64(bodyB64) : (bodyB64 || new Uint8Array(0)); let sent = false;
@@ -134,13 +144,17 @@
   g.__fonSabrDownload = function (job) {
     const S = FonSabr; const id = job.id; const log = []; let requests = 0; let stopped = false; let finished = false;
     // Для диагностики: сколько раз пришёл каждый статус защиты потока и когда впервые; сколько байт и кусков.
-    let idleTimer;
+    const lifetime = new AbortController();
+    let idleTimer, lastHTTPStatus = null, responses = 0;
     const t0 = Date.now(); let firstHTTPStatus = null; const statuses = {}; let bytes = 0; let pieces = 0; let firstByte = -1; let lastByte = -1;
     const sec = () => ((Date.now() - t0) / 1000).toFixed(1);
     const summary = () => 'статусы: ' + (Object.keys(statuses).map((k) => k + '×' + statuses[k].n + ' с ' + statuses[k].at + ' с').join(', ') || 'нет')
       + '; кусков ' + pieces + ', ' + Math.round(bytes / 1024) + ' КБ, первый байт ' + firstByte + ' с, последний ' + lastByte + ' с, всего ' + sec() + ' с';
-    const done = (error) => { if (finished) return; finished = true; stopped = true; clearTimeout(idleTimer); delete g.__fonSabrJobs[id]; log.push(summary());
-      __fonNative.done(id, error || '', JSON.stringify({ log: log.slice(0, 30), requests, firstHTTPStatus })); };
+    const done = (error) => { if (finished) return; finished = true; stopped = true; clearTimeout(idleTimer); delete g.__fonSabrJobs[id];
+      lifetime.abort();
+      log.splice(29);
+      log.push(summary());
+      __fonNative.done(id, error || '', JSON.stringify({ log, requests, firstHTTPStatus, lastHTTPStatus, responses })); };
     try {
       const formats = job.formats.map((f) => { try { return S.buildSabrFormat(f); } catch (e) { return null; } }).filter(Boolean);
       const audio = g.__fonPickAudio(formats, job.audioTrackId);
@@ -162,9 +176,11 @@
         return new Promise((ok) => setTimeout(ok, requests > 1 ? 50 : 0))
           .then(() => {
             if (stopped) throw new Error('остановлено');
-            return g.__fonFetch(input, init);
+            return g.__fonFetch(input, init, lifetime.signal);
           })
           .then((response) => {
+            responses += 1;
+            lastHTTPStatus = response.status;
             if (firstHTTPStatus === null) firstHTTPStatus = response.status;
             if (response.status === 403) stop('HTTP 403');
             return response;

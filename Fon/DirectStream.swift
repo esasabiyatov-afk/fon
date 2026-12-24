@@ -159,7 +159,12 @@ enum DirectStream {
         request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         let cookie = YouTubeSession.cookieHeader
         if let cookie { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
-        guard let (page, _) = try? await URLSession.shared.data(for: request) else { outcome.reason = "страница не ответила"; return outcome }
+        let pageReply = await PlaybackHTTP.send(request)
+        guard (200...299).contains(pageReply.status) else {
+            outcome.reason = "страница MWEB: " + pageReply.summary
+            return outcome
+        }
+        let page = pageReply.data
         guard let context = YouTubeStreams.jsonObject(in: page, after: "\"INNERTUBE_CONTEXT\":"),
               let client = context["client"] as? [String: Any] else { outcome.reason = "на странице нет клиента"; return outcome }
         let jsPath = YouTubeStreams.string(in: page, after: "\"jsUrl\":\"") ?? YouTubeStreams.string(in: page, after: "\"PLAYER_JS_URL\":\"")
@@ -205,8 +210,15 @@ enum DirectStream {
             YouTubeAccount.headers.forEach { api.setValue($0.value, forHTTPHeaderField: $0.key) }
         }
         let tokenNote: String = (videoToken != nil ? "токен видео: да" : "токен видео: нет") + (sts != nil ? ", STS \(sts!)" : ", STS нет")
-        guard let (data, _) = try? await URLSession.shared.data(for: api),
-              let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { outcome.reason = "плеер не ответил (\(tokenNote))"; return outcome }
+        let apiReply = await PlaybackHTTP.send(api)
+        guard (200...299).contains(apiReply.status) else {
+            outcome.reason = "API плеера MWEB: " + apiReply.summary
+            return outcome
+        }
+        guard let response = try? JSONSerialization.jsonObject(with: apiReply.data) as? [String: Any] else {
+            outcome.reason = "API плеера MWEB: \(apiReply.summary), не JSON"
+            return outcome
+        }
         let playability = response["playabilityStatus"] as? [String: Any] ?? [:]
         let status = playability["status"] as? String ?? "?"
         guard status == "OK" else {
@@ -232,22 +244,26 @@ enum DirectStream {
         }
         let found = await streams(from: response, playerURL: playerURL, agent: agent)
         guard let first = found.streams.first else { outcome.reason = found.note + " (\(tokenNote))"; return outcome }
-        if await opens(first) {
+        let initial = await rangeCheck(first)
+        let initialNote = "\(first.client): \(initial.summary)"
+        if initial.opens {
             outcome.streams = await asFiles(found.streams, videoID: videoID)
-            outcome.reason = tokenNote
+            outcome.reason = initialNote + ", " + tokenNote
             return outcome
         }
         guard let binding, let token = await SabrEngine.poToken(for: binding) else {
-            outcome.reason = "ссылки не пускают, токена сессии нет (\(tokenNote))"
+            outcome.reason = "\(initialNote), токена сессии нет (\(tokenNote))"
             return outcome
         }
         let signed = found.streams.map { AudioStream(url: adding(poToken: token, to: $0.url), headers: $0.headers, client: $0.client) }
-        if await opens(signed[0]) {
+        let retry = await rangeCheck(signed[0])
+        let checks = "\(initialNote); повтор с pot: \(retry.summary)"
+        if retry.opens {
             outcome.streams = await asFiles(signed, videoID: videoID)
-            outcome.reason = "с pot, " + tokenNote
+            outcome.reason = checks + ", " + tokenNote
             return outcome
         }
-        outcome.reason = "ссылки не пускают и с pot (\(tokenNote))"
+        outcome.reason = "\(checks) (\(tokenNote))"
         return outcome
     }
 
@@ -332,13 +348,11 @@ enum DirectStream {
     }
 
     /// Первый 1 КБ ссылки: пускает ли googlevideo (200/206).
-    private static func opens(_ stream: AudioStream) async -> Bool {
-        var request = URLRequest(url: stream.url, timeoutInterval: 10)
+    static func rangeCheck(_ stream: AudioStream, timeout: TimeInterval = 10) async -> PlaybackHTTP {
+        var request = URLRequest(url: stream.url, timeoutInterval: timeout)
         stream.headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
-        guard let (_, reply) = try? await URLSession.shared.data(for: request) else { return false }
-        let code = (reply as? HTTPURLResponse)?.statusCode ?? 0
-        return code == 200 || code == 206
+        return await PlaybackHTTP.send(request)
     }
 
     /// Для диагностики: звук 140 и файл 18 из готового ответа плеера (например, m.youtube — MWEB отдаёт ссылки всем
@@ -395,9 +409,11 @@ enum DirectStream {
         request.setValue("ru-RU,ru;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         if let cookie { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
-        guard let (data, reply) = try? await URLSession.shared.data(for: request) else { return fail("YouTube не ответил (сеть)") }
-        let http = reply as? HTTPURLResponse
+        let reply = await PlaybackHTTP.send(request)
+        let http = reply.response
+        let data = reply.data
         if let final = http?.url, final.path.hasPrefix("/sorry") || final.host != url.host { return fail("YouTube просит проверку (капча)") }
+        guard (200...299).contains(reply.status) else { return fail("страница WEB: " + reply.summary) }
         guard let response = YouTubeStreams.jsonObject(in: data, after: "ytInitialPlayerResponse = ") else { return fail("страница без данных плеера") }
         if let details = response["videoDetails"] as? [String: Any] {
             result.title = details["title"] as? String
