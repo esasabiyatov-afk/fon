@@ -246,7 +246,9 @@ final class PlayerView: UIView, WKScriptMessageHandler, WKNavigationDelegate, WK
         topTitleLabel.text = nil
         progress = 0
         if let id = currentVideoID { updateMiniArtwork(id) }
-        if Settings.nativeAudio && musicMode && NativeAudio.canPlay(url) && !NativeAudio.shared.sabrOnly {
+        let firstID = currentVideoID ?? URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "video_ids" }?.value?.split(separator: ",").first.map(String.init)
+        if Settings.nativeAudio && musicMode && NativeAudio.canPlay(url) && NativeAudio.shared.canStartMusic(firstID) {
             // Системный плеер: веб-страница молчит (иначе два звука), очередь «Играет из» — своя.
             webView.load(URLRequest(url: URL(string: "about:blank")!))
             musicView.systemPlayer = true
@@ -370,7 +372,7 @@ final class PlayerView: UIView, WKScriptMessageHandler, WKNavigationDelegate, WK
             // Звук системного плеера играет, пока страница грузится (`finishHandover` по первому «играет»).
             musicView.systemPlayer = false
             webView.load(URLRequest(url: url))
-        } else if musicMode, Settings.nativeAudio, !NativeAudio.shared.active, !NativeAudio.shared.sabrOnly, let id = currentVideoID,
+        } else if musicMode, Settings.nativeAudio, !NativeAudio.shared.active, let id = currentVideoID, NativeAudio.shared.canStartMusic(id),
                   NativeAudio.shared.fellBackID != id,
                   var components = URLComponents(string: "https://m.youtube.com/watch") {
             // Обратно в режим музыки — тот же трек снова в системный плеер, с того же места
@@ -897,7 +899,7 @@ final class PlayerView: UIView, WKScriptMessageHandler, WKNavigationDelegate, WK
         queueIDs = saved.queue.map { Set($0) }
         musicView.sourceName = saved.source ?? (saved.list?.hasPrefix("RD") == true ? tr("Микс") : "YouTube")
         musicView.reset(id: saved.id)
-        musicView.systemPlayer = Settings.nativeAudio && !NativeAudio.shared.sabrOnly
+        musicView.systemPlayer = Settings.nativeAudio && NativeAudio.shared.canStartMusic(saved.id)
         AppJournal.add("запуск: в мини-плеере последний трек \(saved.id)")
         applyState(id: saved.id, title: saved.title, artist: saved.artist, paused: true, time: saved.time, duration: saved.duration, loop: false)
         updateVisibility()

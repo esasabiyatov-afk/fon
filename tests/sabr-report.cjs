@@ -9,6 +9,7 @@ async function checkParallelReports() {
     const bothDone = new Promise(resolve => { finish = resolve; });
     const context = vm.createContext({
         setTimeout,
+        clearTimeout,
         __fonNative: {
             done(id, error, json) {
                 completed.push({id, error, ...JSON.parse(json)});
@@ -24,6 +25,7 @@ async function checkParallelReports() {
                     this.response = fetchFunction(videoId);
                 }
                 on() {}
+                async abort() {}
                 start() {
                     return {audioStream: {getReader: () => ({
                         read: () => this.response.then(({status}) => {

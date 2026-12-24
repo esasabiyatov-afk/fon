@@ -134,24 +134,39 @@
   g.__fonSabrDownload = function (job) {
     const S = FonSabr; const id = job.id; const log = []; let requests = 0; let stopped = false; let finished = false;
     // Для диагностики: сколько раз пришёл каждый статус защиты потока и когда впервые; сколько байт и кусков.
+    let idleTimer;
     const t0 = Date.now(); let firstHTTPStatus = null; const statuses = {}; let bytes = 0; let pieces = 0; let firstByte = -1; let lastByte = -1;
     const sec = () => ((Date.now() - t0) / 1000).toFixed(1);
     const summary = () => 'статусы: ' + (Object.keys(statuses).map((k) => k + '×' + statuses[k].n + ' с ' + statuses[k].at + ' с').join(', ') || 'нет')
       + '; кусков ' + pieces + ', ' + Math.round(bytes / 1024) + ' КБ, первый байт ' + firstByte + ' с, последний ' + lastByte + ' с, всего ' + sec() + ' с';
-    const done = (error) => { if (finished) return; finished = true; stopped = true; delete g.__fonSabrJobs[id]; log.push(summary());
+    const done = (error) => { if (finished) return; finished = true; stopped = true; clearTimeout(idleTimer); delete g.__fonSabrJobs[id]; log.push(summary());
       __fonNative.done(id, error || '', JSON.stringify({ log: log.slice(0, 30), requests, firstHTTPStatus })); };
     try {
       const formats = job.formats.map((f) => { try { return S.buildSabrFormat(f); } catch (e) { return null; } }).filter(Boolean);
       const audio = g.__fonPickAudio(formats, job.audioTrackId);
       if (!audio) return done('нет звуковой дорожки mp4 (' + formats.length + ' форматов)');
+      // Только загрузка звука. Пустые ответы и статусы не продлевают ожидание.
+      const stop = (reason) => {
+        if (finished) return;
+        done(reason);
+        stream.abort().catch(() => {});
+      };
+      const resetIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => stop('нет новых данных 10 с'), 10000);
+      };
       const fetchFunction = (input, init) => {
         if (stopped) return Promise.reject(new Error('остановлено'));
         requests += 1;
         // Пустые ответы иначе крутят цикл запросов без паузы.
         return new Promise((ok) => setTimeout(ok, requests > 1 ? 50 : 0))
-          .then(() => g.__fonFetch(input, init))
+          .then(() => {
+            if (stopped) throw new Error('остановлено');
+            return g.__fonFetch(input, init);
+          })
           .then((response) => {
             if (firstHTTPStatus === null) firstHTTPStatus = response.status;
+            if (response.status === 403) stop('HTTP 403');
             return response;
           });
       };
@@ -162,11 +177,14 @@
       log.push('звук itag ' + audio.itag + (audio.audioTrackId ? ' ' + audio.audioTrackId : '') + ', PO-токен в запросе: ' + (job.poToken ? 'да' : 'нет'));
       const started = stream.start({ audioFormat: audio, enabledTrackTypes: S.EnabledTrackTypes.AUDIO_ONLY, isPostLiveDvr: false, maxRetries: 4 });
       const reader = started.audioStream.getReader();
-      g.__fonSabrJobs[id] = () => { stopped = true; stream.abort().catch(() => {}); done('отменено'); };
+      g.__fonSabrJobs[id] = (reason) => stop(reason || 'отменено');
+      resetIdle();
       const pump = () => reader.read().then((r) => {
         if (finished) return;
         if (r.done) return done('');
         const v = r.value; const u8 = v instanceof Uint8Array ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+        if (!u8.byteLength) return pump();
+        resetIdle();
         pieces += 1; bytes += u8.byteLength; if (firstByte < 0) firstByte = sec(); lastByte = sec();
         __fonNative.chunk(id, g.__fonB64(u8));
         return pump();
@@ -174,7 +192,7 @@
       pump();
     } catch (e) { done('старт: ' + (e && e.message ? e.message : e)); }
   };
-  g.__fonSabrCancel = function (id) { const c = g.__fonSabrJobs[id]; if (c) c(); };
+  g.__fonSabrCancel = function (id, reason) { const c = g.__fonSabrJobs[id]; if (c) c(reason); };
 })(globalThis);
 
 // Видео по SABR (свой видеоплеер): __fonSabrVideo(job) — видео и звук двумя дорожками fMP4,

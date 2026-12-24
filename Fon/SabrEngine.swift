@@ -206,7 +206,7 @@ final class SabrEngine {
         // Обычно трек приходит за секунды; повис — не ждём вечно.
         queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
             guard let self, self.jobs[id] != nil else { return }
-            context.evaluateScript("__fonSabrCancel(\(id))")
+            context.evaluateScript("__fonSabrCancel(\(id), 'слишком долго')")
             self.complete(id, error: "SABR: слишком долго", info: "")
         }
     }

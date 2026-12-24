@@ -337,6 +337,20 @@ enum YouTubeStreams {
     }
 }
 
+/// Один поиск на трек для плеера и предзагрузки. Диагностика выполняется отдельно.
+private actor MusicSearch {
+    static let shared = MusicSearch()
+    private var running: [String: Task<YouTubeStreams.Result, Never>] = [:]
+
+    func find(_ id: String) async -> YouTubeStreams.Result {
+        if let task = running[id] { return await task.value }
+        let task = Task { await DirectStream.find(id) }
+        running[id] = task
+        defer { running[id] = nil }
+        return await task.value
+    }
+}
+
 /// Системный плеер режима музыки (настройка «Системный плеер»): AVPlayer, своя очередь (микс или
 /// свой плейлист), экран блокировки через MPNowPlayingInfoCenter. Не нашлось потока для первого
 /// трека — `onFallback` отдаёт ссылку, и PlayerView включает её в обычном веб-плеере.
@@ -389,15 +403,20 @@ final class NativeAudio: NSObject {
     private var token = UUID()
     private var playedOnce = false
     private var failuresInRow = 0
-    /// YouTube отдаёт этому устройству видео только своим протоколом (SABR, без ссылок — так на iPad владельца, 1.77):
-    /// 6 часов сразу играем обычным плеером, без попыток и без окна; потом пробуем снова.
+    /// Короткая пауза после отказа сети. Старую шестичасовую отметку сбрасываем при обновлении.
     var sabrOnly: Bool {
-        // С 1.100 SABR играет системный плеер — отметка прошлых версий («6 ч только обычный плеер») больше не нужна.
-        if !UserDefaults.standard.bool(forKey: "sabrFlagReset100") {
-            UserDefaults.standard.set(true, forKey: "sabrFlagReset100")
-            UserDefaults.standard.removeObject(forKey: "sabrOnlyUntil")
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: "sabrFlagReset119") {
+            defaults.set(true, forKey: "sabrFlagReset119")
+            defaults.removeObject(forKey: "sabrOnlyUntil")
         }
-        return (UserDefaults.standard.object(forKey: "sabrOnlyUntil") as? Date ?? .distantPast) > Date()
+        return (defaults.object(forKey: "sabrOnlyUntil") as? Date ?? .distantPast) > Date()
+    }
+
+    func canStartMusic(_ id: String?) -> Bool {
+        if !sabrOnly { return true }
+        guard let id else { return false }
+        return OfflineStore.shared.file(for: id) != nil
     }
     private var extending = false
     private var statusObservation: NSKeyValueObservation?
@@ -428,6 +447,7 @@ final class NativeAudio: NSObject {
     /// Потоки следующего трека, найденные заранее (за ~25 с до конца текущего) — без паузы между треками.
     private var prefetched: [String: YouTubeStreams.Result] = [:]
     private var prefetching = Set<String>()
+    private var skipPrefetchID: String?
     /// Потоки недавно сыгранных треков (ссылки живут часами): «назад» и возврат из режима видео — без нового поиска.
     private var recent: [String: (result: YouTubeStreams.Result, at: Date)] = [:]
     /// Следующий трек заранее открыт (AVURLAsset загрузил начало файла) — переход без ожидания.
@@ -676,6 +696,8 @@ final class NativeAudio: NSObject {
         startPaused = pendingPaused
         pendingStart = nil
         pendingPaused = false
+        currentClient = ""
+        skipPrefetchID = nil
         candidates = []
         triedDirect = false
         triedCachedAudio = false
@@ -696,7 +718,7 @@ final class NativeAudio: NSObject {
         // Скачан (офлайн) — с телефона, но только без сети или когда видео на обложке выключено: в скачанном
         // файле только звук, и с 1.84 у скачанных треков пропало видео (жалоба владельца после 1.86).
         // С сетью файл — запасной вариант, если поток не заиграет (`use`).
-        if let file = OfflineStore.shared.file(for: track.id), !OfflineStore.shared.online || !Settings.videoArtwork {
+        if let file = OfflineStore.shared.file(for: track.id), !OfflineStore.shared.online || !Settings.videoArtwork || sabrOnly {
             if track.title.isEmpty, let saved = OfflineStore.shared.track(for: track.id), queue.indices.contains(index) {
                 queue[index] = saved
                 publish(loading: true)
@@ -746,7 +768,7 @@ final class NativeAudio: NSObject {
             candidates.append(AudioStream(url: file, headers: [:], client: "Скачано")) // поток не заиграл — скачанный файл
         }
         if result.streams.isEmpty, result.noLinks {
-            UserDefaults.standard.set(Date().addingTimeInterval(6 * 3600), forKey: "sabrOnlyUntil")
+            UserDefaults.standard.set(Date().addingTimeInterval(60), forKey: "sabrOnlyUntil")
             UserDefaults.standard.set(result.reason, forKey: "sabrOnlyReason") // для подписи в ⚙ (iPhone 17 после 1.97)
             // Ожидаемо — переходим тихо; но если не справился свой SABR — окно с причиной (iPhone 17 после 1.103).
             lastReason = result.reason?.contains("SABR:") == true ? result.reason : nil
@@ -835,7 +857,7 @@ final class NativeAudio: NSObject {
         let was = currentClient
         let current = token
         Task { [weak self] in
-            let found = await DirectStream.find(track.id)
+            let found = await MusicSearch.shared.find(track.id)
             await MainActor.run {
                 guard let self, self.token == current, self.currentClient == was else { return }
                 let video = found.streams.filter { $0.client != "Прямо звук" && $0.client != "SABR" }
@@ -858,7 +880,7 @@ final class NativeAudio: NSObject {
         triedDirect = true
         let current = token
         Task { [weak self] in
-            let found = await DirectStream.find(track.id)
+            let found = await MusicSearch.shared.find(track.id)
             await MainActor.run {
                 guard let self, self.token == current, self.active else { return }
                 self.use(found, for: track)
@@ -907,7 +929,7 @@ final class NativeAudio: NSObject {
         beginBackgroundTask()
         let current = token
         Task { [weak self] in
-            let found = await DirectStream.find(track.id)
+            let found = await MusicSearch.shared.find(track.id)
             await MainActor.run {
                 guard let self else { return }
                 self.refreshingStream = false
@@ -1153,14 +1175,24 @@ final class NativeAudio: NSObject {
         // 1.109: на каждом переходе ждал поиска ссылки; там же двойная длина 140 не давала дойти до «за 25 с»).
         guard duration.isFinite, duration - time < 25 || time > 5, index + 1 < queue.count else { return }
         let id = queue[index + 1].id
-        guard prefetched[id] == nil, !prefetching.contains(id) else { return }
+        guard skipPrefetchID != id, prefetched[id] == nil, !prefetching.contains(id),
+              OfflineStore.shared.online, !sabrOnly else { return }
+        if !Settings.videoArtwork, OfflineStore.shared.file(for: id) != nil {
+            skipPrefetchID = id
+            return
+        }
+        let current = token
         prefetching.insert(id)
         Task { [weak self] in
-            let result = await DirectStream.find(id)
+            let result = await MusicSearch.shared.find(id)
             await MainActor.run {
                 guard let self else { return }
                 self.prefetching.remove(id)
-                guard !result.streams.isEmpty else { return }
+                guard self.active, self.token == current else { return }
+                guard !result.streams.isEmpty else {
+                    self.skipPrefetchID = id
+                    return
+                }
                 self.prefetched[id] = result
                 // Первый поток открываем заранее: AVPlayer получит уже загруженное начало файла.
                 if let stream = Self.ordered(result.streams).first, self.preparedAssets[stream.url] == nil {

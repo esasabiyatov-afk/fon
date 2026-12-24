@@ -29,7 +29,7 @@ final class SettingsViewController: UITableViewController {
 
     @objc private func nativeChanged() {
         Settings.nativeAudio = nativeSwitch.isOn
-        // Переключили — значит, хотят попробовать снова: забываем «только SABR» (иначе ждать до 6 ч).
+        // Переключили — значит, хотят попробовать снова: забываем «только SABR».
         UserDefaults.standard.removeObject(forKey: "sabrOnlyUntil")
         tableView.reloadSections(IndexSet(integer: 0), with: .none)
     }
@@ -64,8 +64,8 @@ final class SettingsViewController: UITableViewController {
         let time = formatter.string(from: until)
         let reason = UserDefaults.standard.string(forKey: "sabrOnlyReason").map { "\n\n" + $0 } ?? ""
         return AppLanguage.current == .en
-            ? "\n\nNot available on this device right now: YouTube gives it the stream only in its own format (SABR), so music plays in the regular player. Fon will try again after \(time), or turn the switch off and on to try now." + reason
-            : "\n\nСейчас на этом телефоне недоступен: YouTube отдаёт ему поток только в своём формате (SABR), поэтому музыка играет в обычном плеере. Fon попробует снова после \(time) — или выключите и включите переключатель, чтобы попробовать сейчас." + reason
+            ? "\n\nThe stream failed. Online tracks temporarily open in the regular player. Fon will try again after \(time), or turn the switch off and on to try now." + reason
+            : "\n\nНе удалось получить поток. Онлайн-треки временно открываются в обычном плеере. Fon попробует снова после \(time) — или выключите и включите переключатель, чтобы попробовать сейчас." + reason
     }
 
     /// Диагностика системного плеера (`PlayerDiagnostics`, вместо пробы SABR в окне — после 1.103): до ~1 мин,
