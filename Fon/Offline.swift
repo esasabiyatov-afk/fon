@@ -40,6 +40,8 @@ final class OfflineStore {
     private var pending: [(track: Track, source: Source)] = []
     private(set) var downloading: Track?
     private var failed: [String: Date] = [:]
+    private var backoff = AutoDownloadBackoff()
+    var autoDownloadsPaused: Bool { backoff.isPaused() && !pending.isEmpty }
     private var lastFullPlan: Date?
     private var planTimer: Timer?
 
@@ -171,7 +173,12 @@ final class OfflineStore {
     }
 
     private func plan() {
-        guard online, !expensive else { return }
+        guard online else { return }
+        guard !expensive, !backoff.isPaused() else {
+            // После возврата сети ручные задания по-прежнему могут продолжиться.
+            if pending.contains(where: { $0.source == .manual }) { startNext() }
+            return
+        }
         // 1. «Понравившиеся» — все, новые первыми.
         var base: [(Track, Source)] = CloudLikes.shared.tracks.reversed().map { ($0, Source.liked) }
         // 2. Часто слушаю: сыгранные не раз, потом просто последние.
@@ -253,7 +260,9 @@ final class OfflineStore {
     private func startNext() {
         guard downloading == nil, online else { return }
         // Сами по себе — только по Wi-Fi; то, что владелец скачал сам, — по любой сети.
-        while let at = pending.firstIndex(where: { !expensive || $0.source == .manual }) {
+        // После серии отказов ждём следующего обычного события планирования без проверочных запросов.
+        let automatic = !expensive && !backoff.isPaused()
+        while let at = pending.firstIndex(where: { automatic || $0.source == .manual }) {
             let next = pending.remove(at: at)
             if index.entries[next.track.id] != nil { continue }
             if let failedAt = failed[next.track.id], Date().timeIntervalSince(failedAt) < 24 * 3600 { continue }
@@ -266,8 +275,16 @@ final class OfflineStore {
             let item = next
             let destination = fileURL(item.track.id)
             Task { [weak self] in
-                let result = await Self.download(item.track, to: destination)
-                await MainActor.run {
+                let result: (Int64, String?)?
+                let denied: Bool
+                do {
+                    result = try await Self.download(item.track, to: destination)
+                    denied = false
+                } catch {
+                    result = nil
+                    denied = error is MediaRefusal
+                }
+                await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.downloading = nil
                     // Отменили, пока качался (повторное нажатие ↓) — файл не нужен.
@@ -276,6 +293,9 @@ final class OfflineStore {
                         self.notify()
                         self.startNext()
                         return
+                    }
+                    if item.source != .manual, self.backoff.record(denied: denied) {
+                        AppJournal.add("автозагрузки: три HTTP 403 подряд, пауза на 5 минут")
                     }
                     if let result {
                         let (size, title) = result
@@ -318,8 +338,9 @@ final class OfflineStore {
 
     /// Ссылка — как у системного плеера; файл — кусками по 4 МБ (целиком YouTube отдаёт медленно);
     /// у файла 360p оставляем только звук (m4a). Возвращает размер и название с YouTube.
-    private static func download(_ track: Track, to destination: URL) async -> (Int64, String?)? {
+    private static func download(_ track: Track, to destination: URL) async throws -> (Int64, String?)? {
         let found = await DirectStream.find(track.id)
+        if let refusal = found.refusal { throw refusal }
         guard let stream = found.streams.first(where: { $0.client == "Прямо звук" }) ?? found.streams.first else { return nil }
         // Звук по SABR (iPad, iPhone 17) уже лежит файлом m4a — просто копируем.
         if stream.url.isFileURL {
@@ -340,8 +361,13 @@ final class OfflineStore {
             stream.headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
             request.setValue("bytes=\(offset)-\(offset + chunk - 1)", forHTTPHeaderField: "Range")
             guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
+                  let http = response as? HTTPURLResponse else {
                 try? handle.close()
+                return nil
+            }
+            guard (200...299).contains(http.statusCode), !data.isEmpty else {
+                try? handle.close()
+                if http.statusCode == 403 { throw MediaRefusal.direct }
                 return nil
             }
             if total == nil {

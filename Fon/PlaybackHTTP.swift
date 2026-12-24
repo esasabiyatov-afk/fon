@@ -14,6 +14,8 @@ struct PlaybackHTTP {
     var status: Int { response?.statusCode ?? 0 }
     var opens: Bool { failure == nil && (status == 200 || status == 206) && !data.isEmpty }
 
+    var mediaRefusal: MediaRefusal? { status == 403 ? .direct : nil }
+
     var summary: String {
         let result = failure ?? (response == nil ? "нет HTTP-ответа" : "HTTP \(status)")
         var text = "\(result), \(data.count) байт"
@@ -51,5 +53,51 @@ struct PlaybackHTTP {
         } catch {
             return PlaybackHTTP(data: Data(), response: nil, failure: describe(error), milliseconds: elapsed())
         }
+    }
+}
+
+/// Отказ именно в выдаче медиа. HTTP-ошибка страницы и ошибка сети — другие случаи.
+enum MediaRefusal: String, LocalizedError {
+    case direct = "прямая ссылка"
+    case sabr = "SABR"
+
+    var errorDescription: String? { rawValue + ": HTTP 403" }
+}
+
+/// Не переносим отказ одного трека на остальные. Храним только в памяти.
+struct RefusedTracks {
+    private var until: [String: Date] = [:]
+
+    mutating func record(_ id: String, now: Date = Date()) {
+        until = until.filter { $0.value > now }
+        until[id] = now.addingTimeInterval(60)
+    }
+
+    func contains(_ id: String, now: Date = Date()) -> Bool {
+        guard let deadline = until[id] else { return false }
+        return deadline > now
+    }
+}
+
+/// Учитываем только задания автоматической очереди. Ручные действия не меняют её состояние.
+struct AutoDownloadBackoff {
+    private var refusals: [Date] = []
+    private var until = Date.distantPast
+
+    func isPaused(now: Date = Date()) -> Bool { now < until }
+
+    /// Возвращает true один раз при начале паузы.
+    mutating func record(denied: Bool, now: Date = Date()) -> Bool {
+        guard !isPaused(now: now) else { return false }
+        guard denied else {
+            refusals.removeAll()
+            return false
+        }
+        refusals.removeAll { now.timeIntervalSince($0) > 60 }
+        refusals.append(now)
+        guard refusals.count >= 3 else { return false }
+        refusals.removeAll()
+        until = now.addingTimeInterval(300)
+        return true
     }
 }

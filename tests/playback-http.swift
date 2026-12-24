@@ -20,6 +20,34 @@ struct PlaybackHTTPTests {
         precondition(!result(206, 0).opens)
         precondition(!result(403, 100).opens)
         precondition(result(403, 100).summary == "HTTP 403, 100 байт, 35 мс")
+        precondition(result(403, 0).mediaRefusal == .direct)
+        precondition(result(403, 100).mediaRefusal == .direct)
+        for status in [200, 206, 401, 404, 429, 500] {
+            precondition(result(status, 0).mediaRefusal == nil)
+        }
+        let t = Date(timeIntervalSince1970: 1_000)
+        var refused = RefusedTracks()
+        refused.record("a", now: t)
+        precondition(!refused.contains("b", now: t))
+        refused.record("b", now: t.addingTimeInterval(15))
+        precondition(refused.contains("a", now: t.addingTimeInterval(59.9)))
+        precondition(!refused.contains("a", now: t.addingTimeInterval(60)))
+        precondition(refused.contains("b", now: t.addingTimeInterval(60)))
+        precondition(!refused.contains("b", now: t.addingTimeInterval(75)))
+        var automatic = AutoDownloadBackoff()
+        func sample(_ seconds: Double, _ denied: Bool = true) -> Bool {
+            automatic.record(denied: denied, now: t.addingTimeInterval(seconds))
+        }
+        precondition(!sample(0) && !sample(1))
+        precondition(!sample(2, false)) // успех или другая ошибка прерывает серию
+        precondition(!sample(3) && !sample(4))
+        precondition(!sample(66)) // отказы старше минуты уже не учитываются
+        precondition(!sample(70) && sample(74))
+        precondition(automatic.isPaused(now: t.addingTimeInterval(74)))
+        precondition(!sample(100)) // не продлеваем уже начавшуюся паузу
+        precondition(automatic.isPaused(now: t.addingTimeInterval(373.9)))
+        precondition(!automatic.isPaused(now: t.addingTimeInterval(374)))
+        precondition(!sample(374) && !sample(375) && sample(376))
         for (code, label) in [(NSURLErrorTimedOut, "тайм-аут"), (NSURLErrorCancelled, "отменено"),
                               (NSURLErrorNetworkConnectionLost, "соединение оборвалось"),
                               (NSURLErrorDNSLookupFailed, "ошибка DNS")] {

@@ -30,6 +30,7 @@ enum DirectStream {
         ]
         // Устройство, где у www ссылок нет, а m.youtube работает (iPhone 17 после 1.109), — сразу m.youtube: на ~1 с
         // быстрее (владелец: «задержка при перелистывании, а у меня на телефоне сразу»). Не вышло — как обычно.
+        var refusedMobile: Mobile?
         if (UserDefaults.standard.object(forKey: Self.mobileFirstKey) as? Date ?? .distantPast) > Date() {
             let mobile = await mobileAttempt(videoID, fallbackPlayer: nil)
             if !mobile.streams.isEmpty {
@@ -38,6 +39,7 @@ enum DirectStream {
                 found.reason = "сразу m.youtube (\(mobile.reason))"
                 return found
             }
+            if mobile.details.refusal != nil { refusedMobile = mobile }
             AppJournal.add("m.youtube сразу \(videoID): \(mobile.reason) — как обычно")
         }
         var reasons: [String] = []
@@ -52,9 +54,16 @@ enum DirectStream {
             }
             reasons.append(attempt.label.isEmpty ? (result.reason ?? "?") : "\(attempt.label): \(result.reason ?? "?")")
             AppJournal.add("страница \(videoID)\(attempt.label.isEmpty ? "" : " (\(attempt.label))"): \(result.reason ?? "?")")
+            var refusal = refusedMobile?.details.refusal
             // www без ссылок (iPhone 17, iPad) — страница m.youtube, как у Safari на этом телефоне: до SABR.
             if index == 0, result.noLinks {
-                let mobile = await mobileAttempt(videoID, fallbackPlayer: result.sabr?.playerURL)
+                // При mobileFirst эта же проверка могла только что получить отказ.
+                let mobile: Mobile
+                if let refusedMobile {
+                    mobile = refusedMobile
+                } else {
+                    mobile = await mobileAttempt(videoID, fallbackPlayer: result.sabr?.playerURL)
+                }
                 let clients: String = mobile.streams.map(\.client).joined(separator: ", ")
                 let outcome: String = mobile.streams.isEmpty ? mobile.reason : "есть (\(clients)) \(mobile.reason)"
                 AppJournal.add("m.youtube \(videoID): " + outcome)
@@ -67,6 +76,7 @@ enum DirectStream {
                     found.reason = "сработало m.youtube" + (mobile.reason.isEmpty ? "" : " (\(mobile.reason))")
                     return found
                 }
+                refusal = mobile.details.refusal
                 reasons.append("m.youtube: \(mobile.reason)")
             }
             // Обычных ссылок нет (iPad, iPhone 17) — звук по SABR внутри приложения (с 1.100; проба 1.99 — работает).
@@ -90,14 +100,19 @@ enum DirectStream {
                     found.noLinks = false
                     found.reason = nil
                     return found
+                } catch let denied as MediaRefusal {
+                    refusal = denied
+                    reasons.append(denied.localizedDescription)
                 } catch {
                     reasons.append(error.localizedDescription)
                 }
             }
             // Повтор помогает только когда у форматов нет ссылок; сеть, капча, вход — не лечатся.
             last = result
+            last.refusal = refusal
             last.reason = reasons.joined(separator: "; ")
-            guard result.noLinks else { break }
+            // Если сервер уже отклонил поток, варианты страницы с другими cookies не повторяем.
+            guard result.noLinks, refusal == nil else { break }
         }
         return last
     }
@@ -252,6 +267,7 @@ enum DirectStream {
             return outcome
         }
         guard let binding, let token = await SabrEngine.poToken(for: binding) else {
+            outcome.details.refusal = initial.mediaRefusal
             outcome.reason = "\(initialNote), токена сессии нет (\(tokenNote))"
             return outcome
         }
@@ -263,6 +279,7 @@ enum DirectStream {
             outcome.reason = checks + ", " + tokenNote
             return outcome
         }
+        outcome.details.refusal = retry.mediaRefusal
         outcome.reason = "\(checks) (\(tokenNote))"
         return outcome
     }

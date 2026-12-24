@@ -168,9 +168,11 @@ final class PlayerView: UIView, WKScriptMessageHandler, WKNavigationDelegate, WK
         }
         NativeAudio.shared.onFallback = { [weak self] url, reason in
             guard let self else { return }
+            // Возврат из режима видео: та же страница всё ещё играет. Не перезагружаем её.
+            let keepPage = self.takeover.map { $0.id == NativeAudio.shared.fellBackID } ?? false
             self.takeover = nil
             self.musicView.systemPlayer = false
-            self.webView.load(URLRequest(url: url))
+            if !keepPage { self.webView.load(URLRequest(url: url)) }
             // Неожиданная причина — окном с кнопкой «Скопировать»; «только SABR» (iPad) и простой таймаут — тихо.
             if let reason { self.showFallbackReason(reason) }
         }
@@ -229,6 +231,7 @@ final class PlayerView: UIView, WKScriptMessageHandler, WKNavigationDelegate, WK
     /// queue — id треков своего плейлиста: когда YouTube доиграет их и включит что-то своё,
     /// подпись «Играет из» сменится на «Похожие треки».
     func load(_ url: URL, source: String? = nil, queue: [String]? = nil) {
+        takeover = nil
         Self.hasMedia = true
         AppJournal.add("плеер: открыть \(url.path)?\(url.query?.prefix(60) ?? "") — \(Settings.musicMode ? "музыка" : "видео")\(source.map { ", из «\($0)»" } ?? "")")
         queueIDs = queue.map { Set($0) }

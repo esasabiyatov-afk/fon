@@ -87,6 +87,8 @@ final class LibraryViewController: UITableViewController {
             parts.append(tr("нет сети — играют скачанные"))
         } else if store.downloading != nil {
             parts.append(AppLanguage.current == .en ? "downloading, \(store.waitingCount) queued" : "качается, в очереди \(store.waitingCount)")
+        } else if store.autoDownloadsPaused {
+            parts.append(AppLanguage.current == .en ? "auto-downloads paused" : "автозагрузки на паузе")
         } else if store.waitsForWiFi {
             parts.append(tr("ждёт Wi-Fi"))
         }

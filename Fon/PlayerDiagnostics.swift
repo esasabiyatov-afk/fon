@@ -235,7 +235,7 @@ enum PlayerDiagnostics {
         lines.append("«Недавно слушали»: \(Library.shared.history.count); поиск — недавних запросов: \((UserDefaults.standard.stringArray(forKey: "searchHistory") ?? []).count)")
         let offline = OfflineStore.shared
         lines.append("«Скачанные»: \(offline.tracks.count) треков, \(offline.totalSize / 1_048_576) МБ, в очереди \(offline.waitingCount), качается: \(offline.downloading?.id ?? "—"), "
-                     + "сеть: \(offline.online ? (offline.onWiFi ? "Wi-Fi" : "сотовая") : "нет"), ждёт Wi-Fi: \(offline.waitsForWiFi ? "да" : "нет")")
+                     + "сеть: \(offline.online ? (offline.onWiFi ? "Wi-Fi" : "сотовая") : "нет"), ждёт Wi-Fi: \(offline.waitsForWiFi ? "да" : "нет"), пауза автозагрузок: \(offline.autoDownloadsPaused ? "да" : "нет")")
         let feed = MusicFeed.shared
         lines.append("главная музыки: полок \(feed.shelves.count) (\(feed.shelves.map { "\($0.title.prefix(20))·\($0.items.count)" }.prefix(8).joined(separator: ", "))), "
                      + "исполнителей \(feed.artists.count), лента: миксов \(feed.feedMixes.count), видео \(feed.feedVideos.count), не вошёл: \(feed.signedOut ? "да" : "нет")"

@@ -175,6 +175,7 @@ enum YouTubeStreams {
         var reason: String?
         /// У форматов на странице не нашлось ссылок (повтор без cookies посетителя может помочь).
         var noLinks = false
+        var refusal: MediaRefusal?
         /// Адрес и настройки SABR со страницы — для устройств без обычных ссылок (`SabrEngine`).
         var sabr: SabrEngine.Source?
     }
@@ -393,6 +394,22 @@ final class NativeAudio: NSObject {
     var fellBackID: String?
     /// Последняя причина, по которой системному плееру не удалось включить трек.
     private var lastReason: String?
+    private var refused = RefusedTracks()
+
+    func resetPlaybackFailures() {
+        refused = RefusedTracks()
+        fellBackID = nil
+        UserDefaults.standard.removeObject(forKey: "sabrOnlyUntil")
+        UserDefaults.standard.removeObject(forKey: "sabrOnlyReason")
+    }
+
+    private func recordRefusal(_ refusal: MediaRefusal, for id: String) {
+        refused.record(id)
+        // Не предлагать заново старый сетевой адрес при возврате к треку.
+        recent[id] = nil
+        prefetched[id] = nil
+        AppJournal.add("трек \(id): \(refusal.localizedDescription), пауза сетевого поиска 60 с")
+    }
 
     private(set) var active = false
     private let player = AVPlayer()
@@ -411,8 +428,10 @@ final class NativeAudio: NSObject {
     private var queue: [Track] = []
     private var index = 0
     private var playlistID: String?
-    /// Список, из которого играем (для мини-плеера с последним треком при запуске).
-    var listID: String? { playlistID }
+    /// Сохранённая очередь уже задана целиком. Её list нужен для передачи в YouTube,
+    /// но не должен запускать подгрузку новых треков через loadQueue.
+    private var savedListID: String?
+    var listID: String? { playlistID ?? savedListID }
     private var loop = false
     private var candidates: [AudioStream] = []
     /// Откуда играет текущий трек («Скачано» — файл на телефоне, в нём только звук).
@@ -432,9 +451,9 @@ final class NativeAudio: NSObject {
     }
 
     func canStartMusic(_ id: String?) -> Bool {
-        if !sabrOnly { return true }
-        guard let id else { return false }
-        return OfflineStore.shared.file(for: id) != nil
+        guard let id else { return !sabrOnly }
+        if !sabrOnly && !refused.contains(id) { return true }
+        return OfflineStore.shared.file(for: id) != nil || SabrEngine.cached(id) != nil
     }
     private var extending = false
     private var statusObservation: NSKeyValueObservation?
@@ -650,6 +669,7 @@ final class NativeAudio: NSObject {
         playedOnce = false
         failuresInRow = 0
         loop = false
+        savedListID = nil
         pendingStart = value("t").flatMap { Double($0.replacingOccurrences(of: "s", with: "")) }.flatMap { $0 > 0 ? $0 : nil }
         if url.path == "/watch_videos", let list = value("video_ids") {
             // Названия — из скачанных (без сети иначе их не узнать), понравившихся и истории.
@@ -667,6 +687,7 @@ final class NativeAudio: NSObject {
                 queue = ids.map { known[$0] ?? Track(id: $0, title: "", artist: "") }
                 index = at
                 playlistID = nil
+                savedListID = value("list")
             } else {
                 queue = [Track(id: id, title: "", artist: "")]
                 index = 0
@@ -742,7 +763,8 @@ final class NativeAudio: NSObject {
         // Скачан (офлайн) — с телефона, но только без сети или когда видео на обложке выключено: в скачанном
         // файле только звук, и с 1.84 у скачанных треков пропало видео (жалоба владельца после 1.86).
         // С сетью файл — запасной вариант, если поток не заиграет (`use`).
-        if let file = OfflineStore.shared.file(for: track.id), !OfflineStore.shared.online || !Settings.videoArtwork || sabrOnly {
+        let recentlyDenied = refused.contains(track.id)
+        if let file = OfflineStore.shared.file(for: track.id), !OfflineStore.shared.online || !Settings.videoArtwork || sabrOnly || recentlyDenied {
             if track.title.isEmpty, let saved = OfflineStore.shared.track(for: track.id), queue.indices.contains(index) {
                 queue[index] = saved
                 publish(loading: true)
@@ -751,6 +773,12 @@ final class NativeAudio: NSObject {
             candidates = [AudioStream(url: file, headers: [:], client: "Скачано")]
             triedDirect = true
             tryNextCandidate()
+            return
+        }
+        // Внутри очереди playCurrent вызывается напрямую, минуя PlayerView.load.
+        if recentlyDenied || (sabrOnly && SabrEngine.cached(track.id) != nil) {
+            triedDirect = true
+            tryNextCandidate() // сначала локальный кэш, затем обычный плеер
             return
         }
         // Поток следующего трека найден заранее — сразу его; иначе прямой путь (без окна), потом окно.
@@ -791,7 +819,10 @@ final class NativeAudio: NSObject {
         if let file = OfflineStore.shared.file(for: track.id) {
             candidates.append(AudioStream(url: file, headers: [:], client: "Скачано")) // поток не заиграл — скачанный файл
         }
-        if result.streams.isEmpty, result.noLinks {
+        if let refusal = result.refusal, result.streams.isEmpty {
+            recordRefusal(refusal, for: track.id)
+            lastReason = nil // подробности в журнале, не перекрываем плеер окном
+        } else if result.streams.isEmpty, result.noLinks {
             UserDefaults.standard.set(Date().addingTimeInterval(60), forKey: "sabrOnlyUntil")
             UserDefaults.standard.set(result.reason, forKey: "sabrOnlyReason") // для подписи в ⚙ (iPhone 17 после 1.97)
             // Ожидаемо — переходим тихо; но если не справился свой SABR — окно с причиной (iPhone 17 после 1.103).
@@ -878,7 +909,8 @@ final class NativeAudio: NSObject {
     /// по нажатию на сохранённых») — с сетью переходим на поток с видео с того же места, пауза сохраняется.
     func videoWanted() {
         // Скачанный файл или чистый звук m.youtube — в них нет картинки.
-        guard active, currentClient == "Скачано" || currentClient == "Прямо звук", OfflineStore.shared.online, let track = currentTrack else { return }
+        guard active, currentClient == "Скачано" || currentClient == "Прямо звук", OfflineStore.shared.online,
+              let track = currentTrack, !refused.contains(track.id) else { return }
         let was = currentClient
         let current = token
         Task { [weak self] in
@@ -886,7 +918,10 @@ final class NativeAudio: NSObject {
             await MainActor.run {
                 guard let self, self.token == current, self.currentClient == was else { return }
                 let video = found.streams.filter { $0.client != "Прямо звук" && $0.client != "SABR" }
-                guard !video.isEmpty else { return }
+                guard !video.isEmpty else {
+                    if let refusal = found.refusal { self.recordRefusal(refusal, for: track.id) }
+                    return
+                }
                 if let title = found.title { self.rawTitles[track.id] = title }
                 if let spec = found.storyboard { self.storyboards[track.id] = spec }
                 let file = OfflineStore.shared.file(for: track.id).map { AudioStream(url: $0, headers: [:], client: "Скачано") }
@@ -919,7 +954,7 @@ final class NativeAudio: NSObject {
 
     private var playedOnceCurrent: Bool { player.currentTime().seconds > 0.5 }
 
-    /// Трек не заиграл. На экране: первый трек (или два подряд) — в веб-плеер с этим же треком.
+    /// При 403, неудаче первого трека или двух подряд на экране открываем тот же трек в веб-плеере.
     /// В фоне веб-плеер не запустится (владелец: «переходит в обычный плеер и вообще останавливается») —
     /// там пропускаем трек, а после трёх неудач подряд (скорее всего, нет сети) встаём на паузу: ▶ попробует снова.
     private func trackFailed() {
@@ -936,9 +971,10 @@ final class NativeAudio: NSObject {
             return
         }
         failuresInRow += 1
+        let denied = currentTrack.map { refused.contains($0.id) } ?? false
         AppJournal.add("трек не заиграл (подряд \(failuresInRow)), на экране: \(UIApplication.shared.applicationState == .active ? "да" : "нет"); \(lastReason ?? "")")
         if UIApplication.shared.applicationState == .active {
-            if !playedOnce || failuresInRow >= 2 { fallBackToWeb() } else { next() }
+            if denied || !playedOnce || failuresInRow >= 2 { fallBackToWeb() } else { next() }
         } else if failuresInRow < 3 {
             next() // один трек недоступен (возраст, регион, медленная сеть) — пропускаем
         } else {
@@ -976,7 +1012,18 @@ final class NativeAudio: NSObject {
                     return
                 }
                 guard !found.streams.isEmpty else {
-                    self.lastReason = found.reason
+                    if let refusal = found.refusal {
+                        self.recordRefusal(refusal, for: track.id)
+                        self.lastReason = nil
+                        if self.currentClient != "Скачано", let file = OfflineStore.shared.file(for: track.id) {
+                            self.triedDirect = true
+                            self.candidates = [AudioStream(url: file, headers: [:], client: "Скачано")]
+                            self.tryNextCandidate()
+                            return
+                        }
+                    } else {
+                        self.lastReason = found.reason
+                    }
                     self.endBackgroundTask()
                     if UIApplication.shared.applicationState == .active {
                         self.fallBackToWeb()
@@ -996,9 +1043,15 @@ final class NativeAudio: NSObject {
         guard let track = currentTrack else { return }
         AppJournal.add("переход в обычный плеер YouTube: \(track.id)")
         fellBackID = track.id
-        let url = playedOnceCurrent
-            ? handoverURL(id: track.id, time: displayTime)
-            : YouTubeLinks.watch(track.id, list: playlistID) ?? YouTubeLinks.mix(track.id)
+        let position = playedOnceCurrent ? displayTime : (startAt?.seconds ?? 0)
+        let url: URL?
+        if position.isFinite, position > 0 {
+            url = handoverURL(id: track.id, time: position)
+        } else if listID == nil, index + 1 < queue.count {
+            url = YouTubeLinks.queue(queue[index...].prefix(50).map(\.id))
+        } else {
+            url = YouTubeLinks.watch(track.id, list: listID) ?? YouTubeLinks.mix(track.id)
+        }
         let reason = lastReason
         lastReason = nil
         deactivate()
@@ -1029,6 +1082,7 @@ final class NativeAudio: NSObject {
         if findingStream { return }
         if player.currentItem == nil {
             failuresInRow = 0 // после «3 трека подряд не заиграли» — пробуем заново
+            pendingStart = startAt?.seconds // пауза во время поиска не сбрасывает место старта
             playCurrent()
         } else {
             player.play()
@@ -1101,6 +1155,7 @@ final class NativeAudio: NSObject {
         queue += pool
         index = start
         playlistID = nil
+        savedListID = nil
         playCurrent()
         return true
     }
@@ -1201,7 +1256,7 @@ final class NativeAudio: NSObject {
         var components = URLComponents(string: "https://m.youtube.com/watch")!
         components.queryItems = [URLQueryItem(name: "v", value: id),
                                  URLQueryItem(name: "t", value: "\(time.safeInt)s")]
-            + (playlistID.map { [URLQueryItem(name: "list", value: $0)] } ?? [])
+            + (listID.map { [URLQueryItem(name: "list", value: $0)] } ?? [])
         return components.url
     }
 
@@ -1241,7 +1296,7 @@ final class NativeAudio: NSObject {
         let id = queue[index + 1].id
         guard skipPrefetchID != id, prefetched[id] == nil, !prefetching.contains(id),
               OfflineStore.shared.online, !sabrOnly else { return }
-        if !Settings.videoArtwork, OfflineStore.shared.file(for: id) != nil {
+        if refused.contains(id) || (!Settings.videoArtwork && OfflineStore.shared.file(for: id) != nil) {
             skipPrefetchID = id
             return
         }
@@ -1254,6 +1309,7 @@ final class NativeAudio: NSObject {
                 self.prefetching.remove(id)
                 guard self.active, self.token == current else { return }
                 guard !result.streams.isEmpty else {
+                    if let refusal = result.refusal { self.recordRefusal(refusal, for: id) }
                     self.skipPrefetchID = id
                     return
                 }

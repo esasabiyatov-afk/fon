@@ -271,7 +271,9 @@ final class SabrEngine {
             }
         } else {
             try? FileManager.default.removeItem(at: job.temp)
-            let log = ((try? JSONSerialization.jsonObject(with: Data(info.utf8))) as? [String: Any])?["log"] as? [String] ?? []
+            if parsed?["lastHTTPStatus"] as? Int == 403 {
+                return job.finish((.failure(MediaRefusal.sabr), report))
+            }
             let text = error.isEmpty ? "SABR: звук не пришёл (\(job.bytes) байт)" : (error.hasPrefix("SABR") ? error : "SABR: " + error)
             job.finish((.failure(Failure.message(([text] + log.prefix(3)).joined(separator: "; "))), report))
         }

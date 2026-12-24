@@ -30,7 +30,7 @@ final class SettingsViewController: UITableViewController {
     @objc private func nativeChanged() {
         Settings.nativeAudio = nativeSwitch.isOn
         // Переключили — значит, хотят попробовать снова: забываем «только SABR».
-        UserDefaults.standard.removeObject(forKey: "sabrOnlyUntil")
+        NativeAudio.shared.resetPlaybackFailures()
         tableView.reloadSections(IndexSet(integer: 0), with: .none)
     }
 
