@@ -16,6 +16,44 @@ import WebKit
 enum PlayerDiagnostics {
     typealias Progress = @MainActor (String) -> Void
 
+    /// Есть ли HLS и отдаются ли его куски целиком — проверяем первый и последний (а не только начало).
+    private static func hlsProbe(_ videoID: String, agent: String, cookie: String?) async -> String {
+        func get(_ url: URL, cookies: String? = nil) async -> PlaybackHTTP {
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.httpShouldHandleCookies = false
+            request.setValue(agent, forHTTPHeaderField: "User-Agent")
+            if let cookies { request.setValue(cookies, forHTTPHeaderField: "Cookie") }
+            return await PlaybackHTTP.send(request)
+        }
+        func links(_ reply: PlaybackHTTP, base: URL) -> [URL] {
+            String(decoding: reply.data, as: UTF8.self).split(whereSeparator: \.isNewline)
+                .filter { !$0.hasPrefix("#") }
+                .compactMap { URL(string: String($0), relativeTo: base)?.absoluteURL }
+        }
+        guard let pageURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)&app=desktop") else { return "плохая ссылка" }
+        let page = await get(pageURL, cookies: cookie)
+        guard var address = YouTubeStreams.string(in: page.data, after: "\"hlsManifestUrl\":\"")?
+                .replacingOccurrences(of: "\\/", with: "/") else { return "hlsManifestUrl нет (страница: \(page.summary))" }
+        // n в пути (/n/значение/) — решателем, как у обычных ссылок.
+        if let range = address.range(of: "/n/[^/]+", options: .regularExpression),
+           let js = YouTubeStreams.string(in: page.data, after: "\"jsUrl\":\""),
+           let player = URL(string: YouTubeStreams.origin + js.replacingOccurrences(of: "\\/", with: "/")) {
+            let n = String(address[range].dropFirst(3))
+            if let solved = try? await ChallengeSolver.shared.solve(playerURL: player, n: [n], signatures: []).n[n] {
+                address.replaceSubrange(range, with: "/n/" + solved)
+            }
+        }
+        guard let url = URL(string: address) else { return "плохой адрес манифеста" }
+        let master = await get(url)
+        guard let variant = links(master, base: url).first else { return "манифест: \(master.summary)" }
+        let list = await get(variant)
+        let segments = links(list, base: variant)
+        guard let first = segments.first, let last = segments.last else { return "список кусков: \(list.summary)" }
+        let head = await get(first)
+        let tail = await get(last)
+        return "кусков \(segments.count); первый: \(head.summary); последний: \(tail.summary)"
+    }
+
     static func run(videoID: String, progress: @escaping Progress) async -> String {
         var all: [String] = []
         func say(_ line: String) async {
@@ -89,6 +127,11 @@ enum PlayerDiagnostics {
         await say("   www (\(clientLabel(main))): " + (await playerAPI(videoID, page: main, origin: "https://www.youtube.com", agent: YouTubeStreams.iPhoneSafariUserAgent)).text)
         let mweb = await playerAPI(videoID, page: mobile, origin: "https://m.youtube.com", agent: realUA)
         await say("   m.youtube (\(clientLabel(mobile))): " + mweb.text)
+
+        // E2. HLS: по данным yt-dlp, странице Safari на Mac YouTube может отдавать m3u8 без PO-токена.
+        await say("E2. HLS (Safari на Mac)")
+        await say("   со входом: " + (await hlsProbe(videoID, agent: agents[3].1, cookie: login)))
+        await say("   без cookies: " + (await hlsProbe(videoID, agent: agents[3].1, cookie: nil)))
 
         // F. Настоящий WebKit.
         if Task.isCancelled { return finish(all + ["(диагностику закрыли — остановлена)"], started: started) }
