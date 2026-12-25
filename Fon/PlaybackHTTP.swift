@@ -16,6 +16,11 @@ struct PlaybackHTTP {
 
     var mediaRefusal: MediaRefusal? { status == 403 ? .direct : nil }
 
+    // Если повтор не дал поток, сбой транспорта не отменяет уже полученный отказ.
+    func mediaRefusal(after initial: PlaybackHTTP) -> MediaRefusal? {
+        opens ? nil : (mediaRefusal ?? initial.mediaRefusal)
+    }
+
     var summary: String {
         let result = failure ?? (response == nil ? "нет HTTP-ответа" : "HTTP \(status)")
         var text = "\(result), \(data.count) байт"

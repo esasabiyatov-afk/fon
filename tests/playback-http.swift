@@ -25,6 +25,13 @@ struct PlaybackHTTPTests {
         for status in [200, 206, 401, 404, 429, 500] {
             precondition(result(status, 0).mediaRefusal == nil)
         }
+        let denied = result(403, 0)
+        let disconnect = PlaybackHTTP(data: Data(), response: nil, failure: "обрыв", milliseconds: 5)
+        precondition(disconnect.mediaRefusal(after: denied) == .direct)
+        precondition(result(500, 0).mediaRefusal(after: denied) == .direct)
+        precondition(denied.mediaRefusal(after: disconnect) == .direct)
+        precondition(result(206, 1024).mediaRefusal(after: denied) == nil)
+        precondition(disconnect.mediaRefusal(after: result(500, 0)) == nil)
         let forbidden = HTTPURLResponse(url: URL(string: "https://secret.googlevideo.com/secret?token=secret")!,
             statusCode: 403, httpVersion: nil, headerFields: [
                 "Age": "42", "Retry-After": "secret", "WWW-Authenticate": "Bearer secret", "Set-Cookie": "secret"

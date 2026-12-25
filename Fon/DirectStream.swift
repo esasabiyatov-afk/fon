@@ -279,7 +279,7 @@ enum DirectStream {
             outcome.reason = checks + ", " + tokenNote
             return outcome
         }
-        outcome.details.refusal = retry.mediaRefusal
+        outcome.details.refusal = retry.mediaRefusal(after: initial)
         outcome.reason = "\(checks) (\(tokenNote))"
         return outcome
     }
