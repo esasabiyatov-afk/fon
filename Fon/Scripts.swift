@@ -320,6 +320,16 @@ enum Scripts {
     fon.post({ type: 'trackEnding' });
   }, true);
 
+  // Предупреждаем приложение, пока звук ещё идёт: после конца трека iOS может усыпить его раньше, чем дойдёт 'ended'.
+  let warnedID = null;
+  document.addEventListener('timeupdate', (e) => {
+    const v = e.target;
+    if (!(v instanceof HTMLMediaElement) || !fon.realHidden || v.paused || !nearEnd(v)) return;
+    if (warnedID === currentId()) return;
+    warnedID = currentId();
+    fon.post({ type: 'trackEnding' });
+  }, true);
+
   fon.backgroundTick = (first) => {
     const v = fon.video();
     // Видео ещё нет — значит, страница грузится; трек доиграл в фоне — ждём следующий.

@@ -570,6 +570,7 @@ final class PlayerView: UIView, WKScriptMessageHandler, WKNavigationDelegate, WK
                 // iOS ставит паузу не сразу при сворачивании, а через долю секунды — секунду (в 1.52 следили
                 // ~1 с и пропускали её). Поэтому следим всё время, что iOS даёт фоновой задаче (~25 с),
                 // а раньше отпускаем, только если пользователь сам поставил паузу.
+                if tick == 50 && state != "playing" { AppJournal.add("веб-плеер в фоне не заиграл за 25 с: \(state)") }
                 if state == "idle" || tick >= 50 { finish() }
             }
         }
@@ -1004,6 +1005,7 @@ final class PlayerView: UIView, WKScriptMessageHandler, WKNavigationDelegate, WK
         case "queueTook":
             if let id = body["id"] as? String { WebQueue.shared.took(id) }
         case "trackEnding":
+            AppJournal.add("веб-плеер: трек заканчивается")
             onTrackEnding?()
         case "menu":
             youTubeMenuOpen = body["open"] as? Bool == true
