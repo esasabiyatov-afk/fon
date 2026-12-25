@@ -187,12 +187,8 @@ enum DirectStream {
             outcome.reason = "нет кода плеера"
             return outcome
         }
-        // Привязка токена сессии: со входом — DATASYNC_ID до «||», без входа — VISITOR_DATA.
-        let unescape = { (text: String) in text.replacingOccurrences(of: "\\u003d", with: "=").replacingOccurrences(of: "\\u0026", with: "&") }
-        let loggedIn = page.range(of: Data("\"LOGGED_IN\":true".utf8)) != nil
-        let sync = YouTubeStreams.string(in: page, after: "\"DATASYNC_ID\":\"").map(unescape)?.components(separatedBy: "||").first { !$0.isEmpty }
-        let visitor = YouTubeStreams.string(in: page, after: "\"VISITOR_DATA\":\"").map(unescape)
-        let binding = loggedIn ? (sync ?? visitor) : visitor
+        // Токен для googlevideo привязан к id видео (эксперимент YouTube «GVS PO Token → video ID»).
+        let binding = videoID
         // Токен видео — только на экране (окно проверки в фоне может не ответить); готовый из кэша — всегда.
         var videoToken = PoToken.cached(for: videoID)
         if videoToken == nil, await MainActor.run(body: { UIApplication.shared.applicationState != .background }) {
@@ -266,9 +262,9 @@ enum DirectStream {
             outcome.reason = initialNote + ", " + tokenNote
             return outcome
         }
-        guard let binding, let token = await SabrEngine.poToken(for: binding) else {
+        guard let token = await SabrEngine.poToken(for: binding) else {
             outcome.details.refusal = initial.mediaRefusal
-            outcome.reason = "\(initialNote), токена сессии нет (\(tokenNote))"
+            outcome.reason = "\(initialNote), токена потока нет (\(tokenNote))"
             return outcome
         }
         let signed = found.streams.map { AudioStream(url: adding(poToken: token, to: $0.url), headers: $0.headers, client: $0.client) }
@@ -461,13 +457,8 @@ enum DirectStream {
                                             clientName: number(in: data, after: "\"INNERTUBE_CONTEXT_CLIENT_NAME\":") ?? 1,
                                             clientVersion: YouTubeStreams.string(in: data, after: "\"INNERTUBE_CLIENT_VERSION\":\"") ?? "2.20261112.10.00",
                                             formats: adaptive, playerURL: js)
-            // Привязка PO-токена (`PoToken`): со входом — DATASYNC_ID (до «||»), без входа — VISITOR_DATA.
-            let unescape = { (text: String) in text.replacingOccurrences(of: "\\u003d", with: "=").replacingOccurrences(of: "\\u0026", with: "&") }
-            let loggedIn = data.range(of: Data("\"LOGGED_IN\":true".utf8)) != nil
-            let sync = YouTubeStreams.string(in: data, after: "\"DATASYNC_ID\":\"").map(unescape)?
-                .components(separatedBy: "||").first { !$0.isEmpty }
-            let visitorData = YouTubeStreams.string(in: data, after: "\"VISITOR_DATA\":\"").map(unescape)
-            result.sabr?.poBinding = loggedIn ? (sync ?? visitorData) : visitorData
+            // PO-токен потока привязан к id видео, и со входом тоже.
+            result.sabr?.poBinding = videoID
             result.sabr?.duration = Double((response["videoDetails"] as? [String: Any])?["lengthSeconds"] as? String ?? "") ?? 0
             let tracks = ((response["captions"] as? [String: Any])?["playerCaptionsTracklistRenderer"] as? [String: Any])?["captionTracks"] as? [[String: Any]] ?? []
             result.sabr?.captions = tracks.compactMap { track in

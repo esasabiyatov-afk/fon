@@ -55,8 +55,9 @@ final class PoToken: NSObject, WKNavigationDelegate {
 
     private func warmUp() {
         guard let binding = UserDefaults.standard.string(forKey: "poBinding"), working == nil else { return }
-        let soon = (UserDefaults.standard.data(forKey: Self.storeKey).flatMap { try? JSONDecoder().decode([String: Stored].self, from: $0) })?[binding]
-        guard (soon?.until ?? .distantPast) < Date().addingTimeInterval(3600) else { return }
+        // После запуска окна ещё нет: проходим проверку заранее, даже если старый токен жив.
+        guard minterUntil < Date().addingTimeInterval(3600) else { return }
+        minterUntil = .distantPast
         Task { _ = await self.refresh(binding) }
     }
 

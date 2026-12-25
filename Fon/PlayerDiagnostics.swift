@@ -136,7 +136,7 @@ enum PlayerDiagnostics {
         await say("   SABR на странице: форматов \(source.formats.count) (звук mp4: \(audio)), клиент \(source.clientName) \(source.clientVersion), n: "
                   + (source.url.contains("&n=") || source.url.contains("?n=") ? "есть" : "нет"))
         if let binding = source.poBinding, !binding.isEmpty {
-            let kind = binding.hasPrefix("Cg") ? "VISITOR_DATA (без входа)" : "DATASYNC_ID (вход)"
+            let kind = binding == source.videoID ? "id видео" : "сессия"
             await say("   привязка: \(kind), длина \(binding.count); в кэше токен: \(PoToken.cached(for: binding) != nil ? "есть" : "нет")")
             mark = Date()
             let token = await PoToken.shared.fresh(for: binding)

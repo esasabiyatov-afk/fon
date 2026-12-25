@@ -197,8 +197,11 @@ final class SabrEngine {
     /// PO-токен: в фоне — только готовый (скрытое окно там может не ответить), на экране — получить.
     static func poToken(for binding: String) async -> String? {
         if let token = PoToken.cached(for: binding) { return token }
-        let active = await MainActor.run { UIApplication.shared.applicationState != .background }
-        guard active else { return nil }
+        // Токен нужен на каждое видео: в фоне чеканим, если окно уже прошло проверку.
+        let allowed = await MainActor.run {
+            UIApplication.shared.applicationState != .background || PoToken.shared.minterValidUntil > Date().addingTimeInterval(60)
+        }
+        guard allowed else { return nil }
         PoToken.rememberBinding(binding)
         return await PoToken.shared.token(for: binding)
     }
