@@ -783,8 +783,12 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
               AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
         let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
         if AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume) {
-            try? AVAudioSession.sharedInstance().setActive(true)
-            playerView.command("play")
+            if NativeAudio.shared.active {
+                NativeAudio.shared.resumeAfterInterruption()
+            } else {
+                try? AVAudioSession.sharedInstance().setActive(true)
+                playerView.command("play")
+            }
         }
     }
 }

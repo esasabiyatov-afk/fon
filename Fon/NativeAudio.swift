@@ -665,7 +665,7 @@ final class NativeAudio: NSObject {
     /// `paused` — трек передан из веб-плеера на паузе: открыть на том же месте, не включая.
     func start(url: URL, queue ids: [String]?, paused: Bool = false) {
         activate()
-        pendingPaused = paused
+        pendingPaused = paused || interrupted
         // Cookies входа копирует сам поиск потока (`DirectStream.find` → `YouTubeSession.refreshed`) — здесь не ждём,
         // а скачанный трек и найденный раньше поток играют сразу.
         begin(url: url, queue: ids)
@@ -1128,8 +1128,29 @@ final class NativeAudio: NSObject {
         }
     }
 
+    // iOS может не прислать .ended. При явном запуске успешная активация
+    // подтверждает, что прерывание больше не мешает воспроизведению.
+    private func activateSession() -> Bool {
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            if interrupted {
+                interrupted = false
+                AppJournal.add("аудиосессия восстановлена после прерывания")
+            }
+            return true
+        } catch {
+            AppJournal.add("не удалось активировать аудиосессию (\((error as NSError).code))")
+            return false
+        }
+    }
+
+    func resumeAfterInterruption() {
+        guard active, !userPaused, !startPaused, activateSession() else { return }
+        play()
+    }
+
     func play() {
-        guard active else { return }
+        guard active, !interrupted || activateSession() else { return }
         userPaused = false
         startPaused = false
         // Повторное ▶ во время поиска не перезапускает трек и его 30-секундный таймер.
@@ -1470,9 +1491,9 @@ final class NativeAudio: NSObject {
 
     private func activate() {
         if handingOver { _ = finishHandover() } // снова в музыку, пока веб-плеер ещё грузился
+        if !active || interrupted { _ = activateSession() }
         guard !active else { return }
         active = true
-        try? AVAudioSession.sharedInstance().setActive(true)
         let watchdog = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.watchStall() }
         RunLoop.main.add(watchdog, forMode: .common)
         self.watchdog = watchdog
