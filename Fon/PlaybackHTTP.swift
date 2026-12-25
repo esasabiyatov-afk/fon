@@ -72,16 +72,21 @@ enum MediaRefusal: String, LocalizedError {
 /// Не переносим отказ одного трека на остальные. Храним только в памяти.
 struct RefusedTracks {
     private var until: [String: Date] = [:]
+    private var lastRefusal: Date?
 
     mutating func record(_ id: String, now: Date = Date()) {
         until = until.filter { $0.value > now }
         until[id] = now.addingTimeInterval(60)
+        lastRefusal = now
     }
 
-    /// Один отказ может относиться только к треку. Для остальных ждём подтверждения
-    /// от второго трека или уже приостановленной очереди. Новых проверок не запускаем.
+    /// Во время паузы автозагрузок учитываем недавний отказ плеера, даже если
+    /// минутная пауза конкретного трека уже истекла. Сброс настроек очищает оба признака.
     func preferWeb(automaticPaused: Bool, now: Date = Date()) -> Bool {
-        until.values.lazy.filter { $0 > now }.prefix(2).count >= (automaticPaused ? 1 : 2)
+        if automaticPaused, let lastRefusal, now < lastRefusal.addingTimeInterval(AutoDownloadBackoff.duration) {
+            return true
+        }
+        return until.values.lazy.filter { $0 > now }.prefix(2).count == 2
     }
 
     func contains(_ id: String, now: Date = Date()) -> Bool {
@@ -92,6 +97,7 @@ struct RefusedTracks {
 
 /// Учитываем только задания автоматической очереди. Ручные действия не меняют её состояние.
 struct AutoDownloadBackoff {
+    static let duration: TimeInterval = 300
     private var refusals: [Date] = []
     private var until = Date.distantPast
 
@@ -108,7 +114,7 @@ struct AutoDownloadBackoff {
         refusals.append(now)
         guard refusals.count >= 3 else { return false }
         refusals.removeAll()
-        until = now.addingTimeInterval(300)
+        until = now.addingTimeInterval(Self.duration)
         return true
     }
 }

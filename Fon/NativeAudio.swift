@@ -787,7 +787,7 @@ final class NativeAudio: NSObject {
         let denied = refused.contains(track.id)
         let temporaryWeb = preferWeb
         let appState = UIApplication.shared.applicationState
-        let usePage = temporaryWeb && appState == .active
+        let usePage = (temporaryWeb || denied) && appState == .active
         let localFirst = localOnly || denied || !store.online || !Settings.videoArtwork
             || appState == .background || sabrOnly || temporaryWeb
         if localFirst, let file = store.file(for: track.id) {
@@ -803,12 +803,15 @@ final class NativeAudio: NSObject {
         }
         if localFirst, let file = SabrEngine.cached(track.id) {
             triedCachedAudio = true
-            triedDirect = localOnly || denied || usePage || sabrOnly || !store.online
+            triedDirect = localOnly || denied || temporaryWeb || sabrOnly || !store.online
             candidates = [AudioStream(url: file, headers: [:], client: "Прямо звук")]
             tryNextCandidate()
             return
         }
-        if denied || localOnly || usePage {
+        // В фоне при серии отказов используем уже подготовленный поток или
+        // локальную очередь. Не запускаем новый поиск по каждому нажатию.
+        let blocked = temporaryWeb && prefetched[track.id] == nil
+        if denied || localOnly || usePage || blocked {
             triedDirect = true
             if usePage && !startPaused && !userPaused && !interrupted {
                 fallBackToWeb()
@@ -1014,7 +1017,7 @@ final class NativeAudio: NSObject {
             return
         }
         failuresInRow += 1
-        let denied = currentTrack.map { refused.contains($0.id) } ?? false
+        let denied = preferWeb || (currentTrack.map { refused.contains($0.id) } ?? false)
         AppJournal.add("трек не заиграл (подряд \(failuresInRow)), на экране: \(UIApplication.shared.applicationState == .active ? "да" : "нет"); \(lastReason ?? "")")
         let recovery = PlaybackRecovery.decide(onScreen: UIApplication.shared.applicationState == .active,
                                                denied: denied, playedOnce: playedOnce, automatic: automaticAdvance,

@@ -67,7 +67,22 @@ struct PlaybackHTTPTests {
         recent.record("b", now: t.addingTimeInterval(1))
         precondition(recent.preferWeb(automaticPaused: false, now: t.addingTimeInterval(2)))
         precondition(!recent.preferWeb(automaticPaused: false, now: t.addingTimeInterval(60)))
-        precondition(!recent.preferWeb(automaticPaused: true, now: t.addingTimeInterval(61)))
+        precondition(recent.preferWeb(automaticPaused: true, now: t.addingTimeInterval(61)))
+        precondition(!recent.preferWeb(automaticPaused: true, now: t.addingTimeInterval(301)))
+        // Сценарий 1.120: автозагрузки встали, через 4 с плеер получил 403.
+        var downloads = AutoDownloadBackoff()
+        var playback = RefusedTracks()
+        for offset in [-4.0, -2, 0] { _ = downloads.record(denied: true, now: t.addingTimeInterval(offset)) }
+        func useWeb(_ offset: Double) -> Bool {
+            let now = t.addingTimeInterval(offset)
+            return playback.preferWeb(automaticPaused: downloads.isPaused(now: now), now: now)
+        }
+        precondition(!useWeb(0))
+        playback.record("track", now: t.addingTimeInterval(4))
+        precondition(useWeb(4) && useWeb(64) && useWeb(299.9))
+        precondition(!useWeb(300))
+        playback = RefusedTracks()
+        precondition(!useWeb(65))
 
         func recovery(_ foreground: Bool, _ denied: Bool, _ automatic: Bool,
                       _ failures: Int, saved: Int? = nil) -> PlaybackRecovery {
